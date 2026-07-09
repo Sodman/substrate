@@ -1,0 +1,420 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A team of 7 LLM coding agents (planner, triager, architect, coder and
+# three reviewers) sharing a 4-pod WorkerPool — 7:4 oversubscription, so
+# substrate must suspend idle agents and resume them on demand. All 7
+# ActorTemplates run the same ko-built agent binary and differ only in
+# their ROLE env var. The orchestrator Deployment drives the pipeline
+# and serves the demo dashboard.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-team-demo
+
+---
+
+# Holds whichever provider key was supplied at deploy time; the agent
+# picks its provider from the env var name (OPENAI_API_KEY or
+# ANTHROPIC_API_KEY) the install script substitutes into ${LLM_KEY_ENV}.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llm-api-key
+  namespace: agent-team-demo
+type: Opaque
+stringData:
+  api-key: "${LLM_API_KEY}"
+
+---
+
+# Grant ate-api-server read access to only the Secrets that this demo's
+# ActorTemplates reference for env resolution.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ate-api-server-env-sources
+  namespace: agent-team-demo
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["llm-api-key"]
+  verbs: ["get"]
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-api-server-env-sources
+  namespace: agent-team-demo
+subjects:
+- kind: ServiceAccount
+  name: ate-api-server
+  namespace: ate-system
+roleRef:
+  kind: Role
+  name: ate-api-server-env-sources
+  apiGroup: rbac.authorization.k8s.io
+
+---
+
+# 4 worker replicas for 7 agents — enough multiplex pressure to keep
+# suspend/resume visible on the dashboard, with one slot of headroom
+# above the pipeline's peak concurrency (the 3-reviewer fan-out) so a
+# still-suspending agent never stalls the next step.
+apiVersion: ate.dev/v1alpha1
+kind: WorkerPool
+metadata:
+  name: agent-team
+  namespace: agent-team-demo
+  labels:
+    workload: agent-team
+spec:
+  replicas: 4
+  ateomImage: ko://github.com/agent-substrate/substrate/cmd/ateom-gvisor
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: planner
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "planner"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: triager
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "triager"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: architect
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "architect"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: coder
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "coder"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: reviewer-quality
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "reviewer-quality"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: reviewer-completeness
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "reviewer-completeness"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: reviewer-security
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "reviewer-security"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: ${LLM_KEY_ENV}
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+# The orchestrator drives the pipeline (through the atenet router) and
+# serves the demo dashboard. It is a plain Deployment — the whole point
+# is the contrast with the actors it orchestrates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-team-orchestrator
+  namespace: agent-team-demo
+  labels:
+    app: agent-team-orchestrator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-team-orchestrator
+  template:
+    metadata:
+      labels:
+        app: agent-team-orchestrator
+    spec:
+      containers:
+      - name: orchestrator
+        image: ko://github.com/agent-substrate/substrate/demos/agent-team/orchestrator
+        env:
+        - name: PORT
+          value: "8090"
+        - name: ATEAPI_ADDR
+          value: "api.ate-system.svc.cluster.local:443"
+        - name: ATENET_ADDR
+          value: "atenet-router.ate-system.svc.cluster.local:80"
+        - name: ATESPACE
+          value: "agent-team"
+        - name: DEMO_NAMESPACE
+          value: "agent-team-demo"
+        ports:
+        - containerPort: 8090
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8090
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-team-dashboard
+  namespace: agent-team-demo
+spec:
+  type: ClusterIP
+  selector:
+    app: agent-team-orchestrator
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8090
+    protocol: TCP

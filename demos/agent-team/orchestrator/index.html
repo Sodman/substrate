@@ -1,0 +1,424 @@
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent team demo — substrate</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel-2: #0d1117;
+    --line: #30363d; --text: #e6edf3; --muted: #8b949e; --dim: #6e7681;
+    --accent: #79c0ff; --green: #aff5b4; --green-bg: #1f3d1c;
+    --yellow: #d9e58c; --yellow-bg: #2d3a13; --red: #ff8b8b; --red-bg: #3d1c1c;
+    --purple: #d2a8ff; --purple-bg: #2d1c3d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    margin: 0; padding: 1.25em;
+    background: var(--bg); color: var(--text);
+    line-height: 1.4;
+  }
+  header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: .4em; flex-wrap: wrap; gap: .5em; }
+  h1 { font-size: 1.2em; margin: 0; color: var(--accent); }
+  #conn { color: var(--dim); font-size: .85em; }
+  .intro { color: var(--muted); font-size: .85em; line-height: 1.55; max-width: 80em; margin: 0 0 .9em 0; }
+  .intro strong { color: var(--text); }
+
+  .controls {
+    display: flex; gap: .6em; align-items: center; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: .7em .9em; margin-bottom: 1em;
+  }
+  .controls input[type=text] {
+    flex: 1; min-width: 18em;
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
+    color: var(--text); font: inherit; padding: .45em .6em;
+  }
+  .controls button {
+    background: var(--green-bg); color: var(--green); border: 1px solid transparent;
+    font: inherit; padding: .45em 1.1em; border-radius: 4px; cursor: pointer;
+  }
+  .controls button.stop { background: var(--red-bg); color: var(--red); }
+  .controls button:disabled { opacity: .45; cursor: default; }
+  .phase-badge {
+    padding: .15em .7em; border-radius: 999px; font-size: .8em;
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--line);
+    text-transform: uppercase; letter-spacing: .1em;
+  }
+  .phase-badge.active { background: var(--purple-bg); color: var(--purple); border-color: transparent; }
+  .phase-badge.complete { background: var(--green-bg); color: var(--green); border-color: transparent; }
+  .phase-badge.failed { background: var(--red-bg); color: var(--red); border-color: transparent; }
+
+  .section-heading {
+    font-size: .8em; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .12em; margin: 1em 0 .35em 0;
+  }
+  .workers { display: grid; gap: 1em; grid-template-columns: repeat(auto-fit, minmax(16em, 1fr)); }
+  .worker {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: .8em .9em; min-height: 7.5em;
+  }
+  .worker h3 { font-size: .82em; margin: 0 0 .15em 0; color: var(--accent); word-break: break-all; }
+  .worker .meta { color: var(--dim); font-size: .75em; margin-bottom: .6em; }
+  .worker .slot {
+    border: 1px dashed var(--line); border-radius: 6px; padding: .5em .7em;
+    color: var(--dim); font-size: .85em; min-height: 3.2em;
+    display: flex; align-items: center; gap: .6em;
+    transition: border-color .3s, background .3s;
+  }
+  .worker .slot.occupied { border-style: solid; border-color: transparent; background: var(--green-bg); color: var(--green); }
+  .worker .slot .actor-name { font-weight: 600; }
+  .worker .slot .actor-since { font-size: .8em; opacity: .8; }
+
+  .grid { display: grid; gap: 1em; grid-template-columns: 19em 1fr; margin-top: .4em; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); padding: .9em; border-radius: 6px; }
+  .card h2 { font-size: .8em; margin: 0 0 .5em 0; color: var(--muted); text-transform: uppercase; letter-spacing: .12em; }
+
+  .agent-row { padding: .4em 0; border-bottom: 1px solid var(--line); }
+  .agent-row:last-child { border-bottom: 0; }
+  .agent-row .top { display: flex; align-items: center; gap: .5em; justify-content: space-between; }
+  .agent-row .name { color: var(--text); font-size: .9em; }
+  .agent-row .meta { color: var(--dim); font-size: .75em; margin-top: .1em; }
+  .badge {
+    display: inline-block; padding: .05em .55em; border-radius: 999px; font-size: .72em;
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .badge.Running   { background: var(--green-bg);  color: var(--green);  border-color: transparent; }
+  .badge.Resuming  { background: var(--yellow-bg); color: var(--yellow); border-color: transparent; }
+  .badge.Suspending{ background: var(--yellow-bg); color: var(--yellow); border-color: transparent; }
+  .badge.Suspended { background: var(--panel-2);   color: var(--dim); }
+  .badge.Crashed   { background: var(--red-bg);    color: var(--red);    border-color: transparent; }
+
+  .board { display: grid; gap: .8em; grid-template-columns: repeat(4, 1fr); }
+  @media (max-width: 1100px) { .board { grid-template-columns: repeat(2, 1fr); } }
+  .col h4 { font-size: .72em; color: var(--muted); text-transform: uppercase; letter-spacing: .1em; margin: 0 0 .4em 0; }
+  .issue {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+    padding: .5em .65em; margin-bottom: .55em; cursor: pointer; font-size: .82em;
+  }
+  .issue:hover { border-color: var(--accent); }
+  .issue .id { color: var(--dim); font-size: .85em; }
+  .issue.current { border-color: var(--purple); box-shadow: 0 0 0 1px var(--purple); }
+  .issue .iter { color: var(--purple); font-size: .8em; margin-top: .2em; }
+  .issue.waived { border-left: 3px solid var(--yellow); }
+
+  #feed {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+    max-height: 15em; overflow-y: auto; padding: .5em .8em; font-size: .8em;
+    display: flex; flex-direction: column-reverse;
+  }
+  #feed .ev { padding: .12em 0; color: var(--muted); }
+  #feed .ev .t { color: var(--dim); margin-right: .7em; }
+  #feed .ev.approve { color: var(--green); }
+  #feed .ev.reject { color: var(--red); }
+
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; max-width: 62em; width: 90vw; max-height: 85vh;
+    padding: 1.1em 1.3em; font: inherit;
+  }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h2 { margin: 0 0 .2em 0; font-size: 1em; color: var(--accent); }
+  dialog .close { float: right; background: none; border: none; color: var(--muted); font-size: 1.2em; cursor: pointer; }
+  dialog .tabs { display: flex; gap: .5em; margin: .8em 0 .6em 0; }
+  dialog .tabs button {
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--line);
+    font: inherit; font-size: .8em; padding: .3em .8em; border-radius: 4px; cursor: pointer;
+  }
+  dialog .tabs button.on { color: var(--accent); border-color: var(--accent); }
+  dialog pre {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
+    padding: .7em; overflow: auto; max-height: 55vh; font-size: .78em;
+    white-space: pre-wrap; margin: 0;
+  }
+  dialog .rev { margin-bottom: .7em; font-size: .85em; }
+  dialog .rev .who { color: var(--accent); }
+  .empty { color: var(--dim); font-style: italic; font-size: .85em; }
+  .err { color: var(--red); font-size: .85em; }
+</style>
+</head>
+<body>
+<header>
+  <h1>agent team — 7 agents, 4 workers</h1>
+  <span id="conn">connecting…</span>
+</header>
+<p class="intro">
+  A team of LLM coding agents — <strong>planner, triager, architect, coder</strong> and three
+  <strong>reviewers</strong> — collaborates on a project. All 7 run as substrate actors
+  multiplexed onto <strong>4 warm worker pods</strong>: idle agents are checkpointed
+  (suspended) and transparently resumed by the router when the pipeline needs them.
+  Watch the worker slots below swap actors as the pipeline moves.
+</p>
+
+<div class="controls">
+  <span id="phase" class="phase-badge">idle</span>
+  <input id="project" type="text" placeholder="Project for the team to build (blank = default gopher-todo CLI)">
+  <button id="start">Start run</button>
+  <button id="stop" class="stop">Stop</button>
+  <span id="runmsg" class="err"></span>
+</div>
+
+<div class="section-heading">worker pods (the compute)</div>
+<div id="workers" class="workers"><span class="empty">loading…</span></div>
+
+<div class="grid">
+  <div class="card">
+    <h2>agent roster (the actors)</h2>
+    <div id="roster"><span class="empty">no actors yet — start a run</span></div>
+  </div>
+  <div class="card">
+    <h2>issue board <span id="doclink" style="display:none">· <a href="#" style="color:var(--accent)">issues doc</a></span></h2>
+    <div class="board">
+      <div class="col"><h4>todo</h4><div id="col-todo"></div></div>
+      <div class="col"><h4>in progress</h4><div id="col-in-progress"></div></div>
+      <div class="col"><h4>review</h4><div id="col-review"></div></div>
+      <div class="col"><h4>done</h4><div id="col-done"></div></div>
+    </div>
+  </div>
+</div>
+
+<div class="section-heading">event feed</div>
+<div id="feed"></div>
+
+<dialog id="modal">
+  <button class="close" onclick="modal.close()">✕</button>
+  <h2 id="m-title"></h2>
+  <div id="m-desc" class="intro"></div>
+  <div class="tabs">
+    <button data-tab="design">design</button>
+    <button data-tab="files">files</button>
+    <button data-tab="reviews">reviews</button>
+  </div>
+  <div id="m-body"></div>
+</dialog>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+let state = null, actors = [], workers = [];
+let modalIssue = null, modalTab = 'design';
+
+function ago(iso) {
+  if (!iso) return '';
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return s.toFixed(0) + 's';
+  if (s < 3600) return (s / 60).toFixed(0) + 'm' + (s % 60).toFixed(0) + 's';
+  return (s / 3600).toFixed(1) + 'h';
+}
+
+async function getJSON(url) {
+  const r = await fetch(url, {cache: 'no-store'});
+  if (!r.ok) throw new Error(url + ' → ' + r.status);
+  return r.json();
+}
+
+async function tick() {
+  try {
+    const [st, ac, wk] = await Promise.all([
+      getJSON('/api/state'),
+      getJSON('/api/actors'),
+      getJSON('/api/workers').catch(() => ({workers: []})),
+    ]);
+    state = st; actors = ac.actors || []; workers = wk.workers || [];
+    $('conn').textContent = 'live · ' + new Date().toLocaleTimeString();
+    render();
+  } catch (e) {
+    $('conn').textContent = 'connection error: ' + e.message;
+  }
+}
+
+function render() {
+  renderPhase();
+  renderWorkers();
+  renderRoster();
+  renderBoard();
+  renderFeed();
+}
+
+function renderPhase() {
+  const el = $('phase');
+  el.textContent = state.phase;
+  el.className = 'phase-badge';
+  if (state.phase === 'complete') el.classList.add('complete');
+  else if (state.phase === 'failed') el.classList.add('failed');
+  else if (state.phase !== 'idle') el.classList.add('active');
+  $('start').disabled = !!state.running;
+  $('stop').disabled = !state.running;
+  $('runmsg').textContent = state.error || '';
+}
+
+function actorById(id) { return actors.find(a => a.id === id); }
+
+function renderWorkers() {
+  const host = $('workers');
+  if (!workers.length) {
+    host.innerHTML = '<span class="empty">no workers visible — is the WorkerPool deployed?</span>';
+    return;
+  }
+  host.innerHTML = workers.map(w => {
+    let slot = '<div class="slot">free — waiting for a resume</div>';
+    if (w.assignedActor) {
+      const a = actorById(w.assignedActor);
+      const since = a ? ago(a.since) : '';
+      slot = `<div class="slot occupied">
+        <span class="actor-name">${esc(w.assignedActor)}</span>
+        <span class="badge ${esc(a ? a.status : '')}">${esc(a ? a.status : 'assigned')}</span>
+        <span class="actor-since">${since ? since + ' in state' : ''}</span>
+      </div>`;
+    }
+    return `<div class="worker">
+      <h3>${esc(w.pod)}</h3>
+      <div class="meta">pool ${esc(w.pool)}${w.node ? ' · node ' + esc(w.node) : ''}</div>
+      ${slot}
+    </div>`;
+  }).join('');
+}
+
+function renderRoster() {
+  const host = $('roster');
+  if (!actors.length) return;
+  host.innerHTML = actors.map(a => {
+    const meta = (state.agents || {})[a.id] || {};
+    const bits = [];
+    if (meta.callsHandled) bits.push(meta.callsHandled + ' call' + (meta.callsHandled > 1 ? 's' : ''));
+    if (a.resumes) bits.push(a.resumes + ' resume' + (a.resumes > 1 ? 's' : ''));
+    if (meta.historyLen) bits.push('memory ' + meta.historyLen + ' msgs');
+    return `<div class="agent-row">
+      <div class="top">
+        <span class="name">${esc(a.id)}</span>
+        <span class="badge ${esc(a.status)}">${esc(a.status)} ${ago(a.since)}</span>
+      </div>
+      <div class="meta">${esc(bits.join(' · ')) || '&nbsp;'}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderBoard() {
+  const cols = {todo: [], 'in-progress': [], review: [], done: []};
+  for (const is of (state.issues || [])) {
+    const key = (is.status === 'done' || is.status === 'done-waived') ? 'done'
+      : (cols[is.status] ? is.status : 'todo');
+    cols[key].push(is);
+  }
+  for (const [key, list] of Object.entries(cols)) {
+    $('col-' + key).innerHTML = list.map(is => {
+      const current = is.id === state.currentIssueId;
+      const iter = current && state.iteration > 0
+        ? `<div class="iter">revision ${state.iteration} of ${state.maxIterations - 1}</div>` : '';
+      const waived = is.status === 'done-waived' ? ' waived' : '';
+      return `<div class="issue${current ? ' current' : ''}${waived}" onclick="openIssue('${esc(is.id)}')">
+        <div class="id">${esc(is.id)}${waived ? ' · closed with waivers' : ''}</div>
+        <div>${esc(is.title)}</div>${iter}
+      </div>`;
+    }).join('') || '<span class="empty">—</span>';
+  }
+  $('doclink').style.display = state.issuesDoc ? '' : 'none';
+}
+
+function renderFeed() {
+  const evs = (state.events || []).slice().reverse();
+  $('feed').innerHTML = evs.map(e => {
+    let cls = '';
+    if (e.text.includes('✓')) cls = ' approve';
+    if (e.text.includes('✗')) cls = ' reject';
+    const t = new Date(e.at).toLocaleTimeString();
+    return `<div class="ev${cls}"><span class="t">${esc(t)}</span>${esc(e.text)}</div>`;
+  }).join('');
+}
+
+async function openIssue(id) {
+  try {
+    modalIssue = await getJSON('/api/issue?id=' + encodeURIComponent(id));
+  } catch (e) {
+    return;
+  }
+  modalTab = 'design';
+  $('m-title').textContent = modalIssue.issue.id + ' — ' + modalIssue.issue.title;
+  $('m-desc').textContent = modalIssue.issue.description;
+  renderModal();
+  $('modal').showModal();
+}
+
+function renderModal() {
+  for (const b of document.querySelectorAll('dialog .tabs button')) {
+    b.classList.toggle('on', b.dataset.tab === modalTab);
+  }
+  const body = $('m-body');
+  if (modalTab === 'design') {
+    body.innerHTML = modalIssue.design
+      ? `<pre>${esc(modalIssue.design)}</pre>` : '<span class="empty">no design yet</span>';
+  } else if (modalTab === 'files') {
+    body.innerHTML = (modalIssue.files || []).map(f =>
+      `<div class="rev"><span class="who">${esc(f.path)}</span></div><pre>${esc(f.content)}</pre>`
+    ).join('') || '<span class="empty">no files yet</span>';
+  } else {
+    const revs = Object.entries(modalIssue.reviews || {});
+    body.innerHTML = revs.map(([who, r]) =>
+      `<div class="rev">
+        <span class="who">${esc(who)}</span>
+        ${r.approved ? '<span style="color:var(--green)">✓ approved</span>'
+                     : '<span style="color:var(--red)">✗ changes requested</span>'}
+        (iteration ${r.iteration})
+        ${(r.comments || []).map(c => `<div>· ${esc(c)}</div>`).join('')}
+      </div>`
+    ).join('') || '<span class="empty">no reviews yet</span>';
+  }
+}
+
+document.querySelectorAll('dialog .tabs button').forEach(b =>
+  b.addEventListener('click', () => { modalTab = b.dataset.tab; renderModal(); }));
+
+$('doclink').addEventListener('click', (e) => {
+  e.preventDefault();
+  modalIssue = {issue: {id: 'issues', title: 'planner issue list', description: ''},
+                design: state.issuesDoc, files: [], reviews: {}};
+  modalTab = 'design';
+  $('m-title').textContent = 'planner issue list';
+  $('m-desc').textContent = '';
+  renderModal();
+  $('modal').showModal();
+});
+
+$('start').addEventListener('click', async () => {
+  $('runmsg').textContent = '';
+  try {
+    const r = await fetch('/api/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({project: $('project').value}),
+    });
+    if (!r.ok) $('runmsg').textContent = (await r.json()).error || 'start failed';
+  } catch (e) {
+    $('runmsg').textContent = e.message;
+  }
+});
+
+$('stop').addEventListener('click', () => fetch('/api/stop', {method: 'POST'}));
+
+const modal = $('modal');
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
