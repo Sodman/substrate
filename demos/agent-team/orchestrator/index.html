@@ -18,7 +18,7 @@ limitations under the License.
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent team demo — substrate</title>
+<title>Agent team demo · substrate</title>
 <style>
   :root {
     --bg: #0e1116; --panel: #161b22; --panel-2: #0d1117;
@@ -26,6 +26,9 @@ limitations under the License.
     --accent: #79c0ff; --green: #aff5b4; --green-bg: #1f3d1c;
     --yellow: #d9e58c; --yellow-bg: #2d3a13; --red: #ff8b8b; --red-bg: #3d1c1c;
     --purple: #d2a8ff; --purple-bg: #2d1c3d;
+    /* Lane accents: lane identity is color-coded everywhere, on issue
+       cards, agent chips, roster rows, and feed tags. */
+    --lane0: #79c0ff; --lane1: #d2a8ff; --lane2: #ffd57e; --lane3: #aff5b4;
   }
   * { box-sizing: border-box; }
   body {
@@ -34,9 +37,17 @@ limitations under the License.
     background: var(--bg); color: var(--text);
     line-height: 1.4;
   }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+
   header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: .4em; flex-wrap: wrap; gap: .5em; }
-  h1 { font-size: 1.2em; margin: 0; color: var(--accent); }
-  #conn { color: var(--dim); font-size: .85em; }
+  h1 { font-size: 1.2em; margin: 0; color: var(--accent); letter-spacing: .02em; }
+  #conn { color: var(--dim); font-size: .85em; display: inline-flex; align-items: center; gap: .45em; }
+  #conn .live-dot { width: .55em; height: .55em; border-radius: 50%; background: var(--dim); }
+  #conn.ok .live-dot { background: var(--green); animation: pulse 2s infinite; }
   .intro { color: var(--muted); font-size: .85em; line-height: 1.55; max-width: 80em; margin: 0 0 .9em 0; }
   .intro strong { color: var(--text); }
 
@@ -50,10 +61,19 @@ limitations under the License.
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
     color: var(--text); font: inherit; padding: .45em .6em;
   }
+  .controls input[type=text]::placeholder { color: var(--dim); }
+  /* Once a run is submitted the project box is locked to read-only text:
+     drop the box chrome so it reads as a label, not an input. */
+  .controls input[type=text].locked {
+    background: transparent; border-color: transparent; cursor: default;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .controls button {
     background: var(--green-bg); color: var(--green); border: 1px solid transparent;
     font: inherit; padding: .45em 1.1em; border-radius: 4px; cursor: pointer;
+    transition: filter .15s;
   }
+  .controls button:hover:not(:disabled) { filter: brightness(1.25); }
   .controls button.stop { background: var(--red-bg); color: var(--red); }
   .controls button:disabled { opacity: .45; cursor: default; }
   .phase-badge {
@@ -69,33 +89,49 @@ limitations under the License.
     font-size: .8em; color: var(--muted); text-transform: uppercase;
     letter-spacing: .12em; margin: 1em 0 .35em 0;
   }
-  .workers { display: grid; gap: 1em; grid-template-columns: repeat(auto-fit, minmax(16em, 1fr)); }
+  .workers { display: grid; gap: 1em; grid-template-columns: repeat(auto-fit, minmax(15em, 1fr)); }
   .worker {
     background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
     padding: .8em .9em; min-height: 7.5em;
   }
-  .worker h3 { font-size: .82em; margin: 0 0 .15em 0; color: var(--accent); word-break: break-all; }
+  .worker h3 { font-size: .82em; margin: 0 0 .15em 0; color: var(--accent); word-break: break-all; font-weight: 600; }
   .worker .meta { color: var(--dim); font-size: .75em; margin-bottom: .6em; }
   .worker .slot {
     border: 1px dashed var(--line); border-radius: 6px; padding: .5em .7em;
     color: var(--dim); font-size: .85em; min-height: 3.2em;
-    display: flex; align-items: center; gap: .6em;
+    display: flex; align-items: center; gap: .6em; flex-wrap: wrap;
     transition: border-color .3s, background .3s;
   }
-  .worker .slot.occupied { border-style: solid; border-color: transparent; background: var(--green-bg); color: var(--green); }
-  .worker .slot .actor-name { font-weight: 600; }
-  .worker .slot .actor-since { font-size: .8em; opacity: .8; }
+  .worker .slot.occupied { border-style: solid; background: var(--panel-2); color: var(--text); }
+  .worker .slot .actor-since { font-size: .8em; color: var(--dim); }
 
-  .grid { display: grid; gap: 1em; grid-template-columns: 19em 1fr; margin-top: .4em; }
+  /* Scheduling queue: agent calls blocked waiting for a free worker,
+     shown in grant order. Only visible when the pool is over-subscribed. */
+  #queue-wrap {
+    background: var(--yellow-bg); border: 1px solid transparent; border-radius: 6px;
+    padding: .55em .8em; margin-bottom: 1em;
+  }
+  #queue-wrap .qhead {
+    font-size: .8em; color: var(--yellow); text-transform: uppercase;
+    letter-spacing: .1em; margin-bottom: .5em;
+  }
+  #queue-wrap .qhead .note {
+    text-transform: none; letter-spacing: 0; color: var(--dim); margin-left: .5em; font-size: .95em;
+  }
+  #queue { display: flex; flex-wrap: wrap; align-items: center; gap: .35em; }
+  #queue .rank { color: var(--dim); font-size: .72em; margin: 0 .1em; }
+
+  .grid { display: grid; gap: 1em; grid-template-columns: 20em 1fr; margin-top: .4em; }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
   .card { background: var(--panel); border: 1px solid var(--line); padding: .9em; border-radius: 6px; }
   .card h2 { font-size: .8em; margin: 0 0 .5em 0; color: var(--muted); text-transform: uppercase; letter-spacing: .12em; }
 
-  .agent-row { padding: .4em 0; border-bottom: 1px solid var(--line); }
+  .agent-row { padding: .4em 0 .4em .6em; border-bottom: 1px solid var(--line); border-left: 2px solid transparent; }
   .agent-row:last-child { border-bottom: 0; }
   .agent-row .top { display: flex; align-items: center; gap: .5em; justify-content: space-between; }
-  .agent-row .name { color: var(--text); font-size: .9em; }
+  .agent-row .name { color: var(--text); font-size: .9em; display: inline-flex; align-items: center; gap: .45em; }
   .agent-row .meta { color: var(--dim); font-size: .75em; margin-top: .1em; }
+
   .badge {
     display: inline-block; padding: .05em .55em; border-radius: 999px; font-size: .72em;
     background: var(--panel-2); color: var(--muted); border: 1px solid var(--line);
@@ -107,18 +143,96 @@ limitations under the License.
   .badge.Suspended { background: var(--panel-2);   color: var(--dim); }
   .badge.Crashed   { background: var(--red-bg);    color: var(--red);    border-color: transparent; }
 
-  .board { display: grid; gap: .8em; grid-template-columns: repeat(4, 1fr); }
+  .dot { width: .5em; height: .5em; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.Running  { background: var(--green); animation: pulse 1.2s infinite; }
+  .dot.Resuming { background: var(--yellow); animation: pulse .7s infinite; }
+  .dot.Suspending { background: var(--yellow); }
+  .dot.Crashed  { background: var(--red); }
+
+  .board { display: grid; gap: .8em; grid-template-columns: repeat(5, 1fr); }
   @media (max-width: 1100px) { .board { grid-template-columns: repeat(2, 1fr); } }
   .col h4 { font-size: .72em; color: var(--muted); text-transform: uppercase; letter-spacing: .1em; margin: 0 0 .4em 0; }
+  .col h4 .count { color: var(--dim); }
   .issue {
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
     padding: .5em .65em; margin-bottom: .55em; cursor: pointer; font-size: .82em;
+    border-left: 3px solid var(--line);
+    transition: border-color .15s;
   }
   .issue:hover { border-color: var(--accent); }
   .issue .id { color: var(--dim); font-size: .85em; }
-  .issue.current { border-color: var(--purple); box-shadow: 0 0 0 1px var(--purple); }
-  .issue .iter { color: var(--purple); font-size: .8em; margin-top: .2em; }
-  .issue.waived { border-left: 3px solid var(--yellow); }
+  .issue .iter { font-size: .8em; margin-top: .25em; }
+  .issue.waived { border-left-color: var(--yellow); }
+  .issue.done-card { border-left-color: var(--green-bg); }
+  .issue.failed-card { border-left-color: var(--red); }
+  .issue .errline { color: var(--red); font-size: .78em; margin-top: .25em; word-break: break-word; }
+  /* Done-column CD badges: Deployed once a successful ship included
+     this issue; Building/Deploying while its first ship is in flight. */
+  .issue .id-row { display: flex; align-items: center; gap: .4em; justify-content: space-between; }
+  .issue .id-row .id { flex: 1; min-width: 0; }
+  .badge.deploy-Deployed  { background: var(--green-bg);  color: var(--green);  border-color: transparent; }
+  .badge.deploy-Building  { background: var(--yellow-bg); color: var(--yellow); border-color: transparent; }
+  .badge.deploy-Deploying { background: var(--purple-bg); color: var(--purple); border-color: transparent; }
+  /* Todo-column: issue is waiting on a prerequisite that has not
+     landed yet, so lanes will not pick it up. */
+  .badge.blocked { background: var(--yellow-bg); color: var(--yellow); border-color: transparent; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .retry-btn {
+    background: var(--red-bg); color: var(--red); border: 1px solid transparent;
+    font: inherit; font-size: .75em; padding: .15em .7em; border-radius: 999px;
+    cursor: pointer; margin-top: .35em;
+  }
+  .retry-btn:hover { filter: brightness(1.3); }
+
+  .feedback-card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: .75em .9em; margin-bottom: 1em;
+  }
+  .feedback-card .hint {
+    color: var(--dim); font-size: .78em; margin: 0 0 .55em 0; line-height: 1.45;
+  }
+  .feedback-row { display: flex; gap: .5em; align-items: flex-end; }
+  .feedback-row textarea {
+    flex: 1; min-width: 0; min-height: 3.2em; max-height: 10em; resize: vertical;
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
+    color: var(--text); font: inherit; font-size: .85em; padding: .45em .6em;
+    line-height: 1.4;
+  }
+  .feedback-row textarea::placeholder { color: var(--dim); }
+  .feedback-row button {
+    background: var(--panel-2); color: var(--accent); border: 1px solid var(--line);
+    font: inherit; font-size: .85em; padding: .45em .9em; border-radius: 4px; cursor: pointer;
+    white-space: nowrap; align-self: stretch;
+  }
+  .feedback-row button:hover:not(:disabled) { border-color: var(--accent); }
+  .feedback-row button:disabled { opacity: .45; cursor: default; }
+
+  /* Shared compact +/- buttons for lane and worker scale controls. */
+  .scale-ctl {
+    display: inline-flex; align-items: center; gap: .35em;
+    font-size: .8em; color: var(--muted);
+  }
+  .scale-ctl b { color: var(--text); font-weight: 600; min-width: 1.2em; text-align: center; }
+  .scale-ctl button {
+    background: var(--panel-2); color: var(--accent); border: 1px solid var(--line);
+    font: inherit; font-size: .85em; padding: .15em .5em; border-radius: 4px; cursor: pointer;
+    line-height: 1.2; min-width: 1.6em;
+  }
+  .scale-ctl button:hover:not(:disabled) { border-color: var(--accent); }
+  .scale-ctl button:disabled { opacity: .45; cursor: default; }
+  .section-heading .scale-ctl { text-transform: none; letter-spacing: 0; margin-left: .6em; }
+  .section-heading .err { text-transform: none; letter-spacing: 0; margin-left: .5em; font-size: .9em; }
+
+  /* Agent chips: who is on this issue right now. Dot mirrors the
+     actor's live substrate status; reviewers pick up ✓/✗ as verdicts
+     land. */
+  .chips { display: flex; flex-wrap: wrap; gap: .3em; margin-top: .4em; }
+  .chip {
+    display: inline-flex; align-items: center; gap: .35em;
+    font-size: .72em; padding: .1em .55em; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+  }
+  .chip .verdict.ok { color: var(--green); }
+  .chip .verdict.no { color: var(--red); }
 
   #feed {
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
@@ -127,8 +241,31 @@ limitations under the License.
   }
   #feed .ev { padding: .12em 0; color: var(--muted); }
   #feed .ev .t { color: var(--dim); margin-right: .7em; }
+  #feed .ev .lane-tag { font-weight: 600; margin-right: .35em; }
+  #feed .ev .cd-tag { font-weight: 600; margin-right: .35em; color: var(--green); }
   #feed .ev.approve { color: var(--green); }
   #feed .ev.reject { color: var(--red); }
+
+  /* Continuous-deployment panel: click for Dockerfile/manifests/log. */
+  .cd-card { cursor: pointer; transition: border-color .15s; }
+  .cd-card:hover { border-color: var(--accent); }
+  .cd-card .top-row { display: flex; gap: .8em; align-items: center; flex-wrap: wrap; }
+  .cd-card .meta { color: var(--muted); font-size: .85em; }
+  .cd-card .preview-row {
+    margin-top: .55em; font-size: .85em; display: flex; flex-wrap: wrap;
+    gap: .5em .9em; align-items: baseline;
+  }
+  .cd-card .preview-row a {
+    color: var(--green); text-decoration: none; border-bottom: 1px solid transparent;
+  }
+  .cd-card .preview-row a:hover { border-bottom-color: var(--green); }
+  .cd-card .preview-row .fallback { color: var(--dim); font-size: .9em; }
+  .cd-card .preview-row .fallback a { color: var(--muted); }
+  .cd-card pre {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
+    padding: .6em; overflow: auto; max-height: 10em; font-size: .75em;
+    white-space: pre-wrap; margin: .5em 0 0 0;
+  }
 
   dialog {
     background: var(--panel); color: var(--text); border: 1px solid var(--line);
@@ -157,41 +294,100 @@ limitations under the License.
 </head>
 <body>
 <header>
-  <h1>agent team — 7 agents, 4 workers</h1>
-  <span id="conn">connecting…</span>
+  <h1 id="title">agent team</h1>
+  <span id="conn"><span class="live-dot"></span><span id="conn-text">connecting…</span></span>
 </header>
 <p class="intro">
-  A team of LLM coding agents — <strong>planner, triager, architect, coder</strong> and three
-  <strong>reviewers</strong> — collaborates on a project. All 7 run as substrate actors
-  multiplexed onto <strong>4 warm worker pods</strong>: idle agents are checkpointed
-  (suspended) and transparently resumed by the router when the pipeline needs them.
-  Watch the worker slots below swap actors as the pipeline moves.
+  A team of LLM coding agents works several issues in parallel: a shared <strong>planner</strong>
+  and <strong>triager</strong>, plus an architect, coder, executing tester, and two reviewers per
+  lane. A shared <strong>builder</strong> and <strong>deployer</strong> continuously ship the
+  result: every completed issue is rebuilt into a container image (kaniko) and rolled out to the
+  demo namespace. They all run as substrate actors multiplexed onto a small pool of warm worker
+  pods, so idle agents are checkpointed (suspended) and resumed by the router on demand. Lane 1
+  has top priority; when workers are contended, its calls jump the queue — any agents waiting for a
+  free worker appear in <strong>awaiting scheduling</strong> above the pool. Scale <strong>lanes</strong>
+  and <strong>worker pods</strong> live from the dashboard (+/−) while a run is in flight.
 </p>
 
 <div class="controls">
   <span id="phase" class="phase-badge">idle</span>
+  <span class="scale-ctl" title="Concurrent issue lanes">
+    lanes <b id="lane-n">1</b>
+    <button id="lane-add" type="button" title="Add a lane">+</button>
+    <button id="lane-rm" type="button" title="Remove a lane">−</button>
+  </span>
   <input id="project" type="text" placeholder="Project for the team to build (blank = default gopher-todo CLI)">
-  <button id="start">Start run</button>
+  <button id="start">Start project</button>
   <button id="stop" class="stop">Stop</button>
+  <span id="tokens" style="color:var(--dim);font-size:.8em"></span>
   <span id="runmsg" class="err"></span>
 </div>
 
-<div class="section-heading">worker pods (the compute)</div>
+<div id="queue-wrap" style="display:none">
+  <div class="qhead">awaiting scheduling<span id="queue-note" class="note"></span></div>
+  <div id="queue"></div>
+</div>
+
+<div class="section-heading">worker pods (the compute)
+  <span class="scale-ctl" title="WorkerPool replicas">
+    <button id="worker-add" type="button" title="Add a worker">+</button>
+    <button id="worker-rm" type="button" title="Remove an idle worker">−</button>
+  </span>
+  <span id="worker-msg" class="err"></span>
+</div>
 <div id="workers" class="workers"><span class="empty">loading…</span></div>
+
+<div class="section-heading">feedback (to the planner)</div>
+<div class="feedback-card">
+  <p class="hint">
+    Tell the team what to change or add. The shared <strong>planner</strong> turns your
+    feedback into one or more issues on the board; lanes pick them up like any other todo.
+    Works mid-run and after a run finishes.
+  </p>
+  <div class="feedback-row">
+    <textarea id="feedback" rows="2"
+      placeholder="e.g. add dark mode, fix the empty-state copy, split auth into its own package…"></textarea>
+    <button id="feedback-btn" type="button">send feedback</button>
+  </div>
+</div>
 
 <div class="grid">
   <div class="card">
     <h2>agent roster (the actors)</h2>
-    <div id="roster"><span class="empty">no actors yet — start a run</span></div>
+    <div id="roster"><span class="empty">no actors yet; start a run</span></div>
   </div>
   <div class="card">
-    <h2>issue board <span id="doclink" style="display:none">· <a href="#" style="color:var(--accent)">issues doc</a></span></h2>
+    <h2>issue board
+      <span id="doclink" style="display:none">· <a href="#" style="color:var(--accent)">issues doc</a></span>
+      <span id="projlink" style="display:none">· <a href="#" style="color:var(--green)">built project</a>
+        · <a href="/download/project.tar.gz" style="color:var(--green)">⬇ tar.gz</a></span>
+    </h2>
     <div class="board">
-      <div class="col"><h4>todo</h4><div id="col-todo"></div></div>
-      <div class="col"><h4>in progress</h4><div id="col-in-progress"></div></div>
-      <div class="col"><h4>review</h4><div id="col-review"></div></div>
-      <div class="col"><h4>done</h4><div id="col-done"></div></div>
+      <div class="col"><h4>todo <span class="count" id="n-todo"></span></h4>
+        <div id="col-todo"></div>
+      </div>
+      <div class="col"><h4>in progress <span class="count" id="n-in-progress"></span></h4><div id="col-in-progress"></div></div>
+      <div class="col"><h4>testing <span class="count" id="n-testing"></span></h4><div id="col-testing"></div></div>
+      <div class="col"><h4>review <span class="count" id="n-review"></span></h4><div id="col-review"></div></div>
+      <div class="col"><h4>done <span class="count" id="n-done"></span></h4><div id="col-done"></div></div>
     </div>
+  </div>
+</div>
+
+<div id="cd-section" style="display:none">
+  <div class="section-heading">continuous deployment (builder → kaniko → deployer)</div>
+  <div class="card cd-card" onclick="openDeploy()">
+    <div class="top-row">
+      <span id="cd-phase" class="phase-badge">idle</span>
+      <span id="cd-meta" class="meta"></span>
+    </div>
+    <div id="cd-preview" class="preview-row" style="display:none" onclick="event.stopPropagation()">
+      <a id="cd-preview-host" href="#" target="_blank" rel="noopener">Open live app ↗</a>
+      <span class="fallback">path fallback: <a id="cd-preview-path" href="/preview/" target="_blank" rel="noopener">/preview/</a></span>
+    </div>
+    <div id="cd-history" class="chips"></div>
+    <div id="cd-error" class="err" style="margin-top:.4em"></div>
+    <pre id="cd-log" style="display:none"></pre>
   </div>
 </div>
 
@@ -202,10 +398,10 @@ limitations under the License.
   <button class="close" onclick="modal.close()">✕</button>
   <h2 id="m-title"></h2>
   <div id="m-desc" class="intro"></div>
-  <div class="tabs">
+  <div class="tabs" id="modal-tabs">
     <button data-tab="design">design</button>
     <button data-tab="files">files</button>
-    <button data-tab="reviews">reviews</button>
+    <button data-tab="reviews">tests &amp; reviews</button>
   </div>
   <div id="m-body"></div>
 </dialog>
@@ -218,12 +414,48 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c =>
 
 let state = null, actors = [], workers = [];
 let modalIssue = null, modalTab = 'design';
+// Live review verdicts for in-flight issues, refreshed each tick:
+// issueId -> {reviews: {actor: {approved, iteration}}}
+let reviewCache = {};
+
+const LANE_COLORS = ['var(--lane0)', 'var(--lane1)', 'var(--lane2)', 'var(--lane3)'];
+const laneColor = (lane) => LANE_COLORS[lane % LANE_COLORS.length];
+
+// Which actors are on a lane's issue right now, from the lane's phase.
+function laneActors(l) {
+  const n = l.lane + 1;
+  switch (l.phase) {
+    case 'triage': return ['triager'];
+    case 'design': return ['architect-' + n];
+    case 'implement': return ['coder-' + n];
+    case 'test': return ['tester-' + n];
+    case 'review': return ['reviewer-quality-' + n, 'reviewer-security-' + n];
+    default: return [];
+  }
+}
+
+function fmtTokens(n) {
+  if (!n) return '0';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(n);
+}
 
 function ago(iso) {
   if (!iso) return '';
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
   if (s < 60) return s.toFixed(0) + 's';
   if (s < 3600) return (s / 60).toFixed(0) + 'm' + (s % 60).toFixed(0) + 's';
+  return (s / 3600).toFixed(1) + 'h';
+}
+
+// fmtDur formats a millisecond duration for the roster (last-run time).
+function fmtDur(ms) {
+  if (!ms || ms < 0) return '';
+  const s = ms / 1000;
+  if (s < 1) return Math.round(ms) + 'ms';
+  if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm' + Math.round(s % 60) + 's';
   return (s / 3600).toFixed(1) + 'h';
 }
 
@@ -241,22 +473,60 @@ async function tick() {
       getJSON('/api/workers').catch(() => ({workers: []})),
     ]);
     state = st; actors = ac.actors || []; workers = wk.workers || [];
-    $('conn').textContent = 'live · ' + new Date().toLocaleTimeString();
+    await refreshReviewCache();
+    $('conn').classList.add('ok');
+    $('conn-text').textContent = 'live · ' + new Date().toLocaleTimeString();
     render();
   } catch (e) {
-    $('conn').textContent = 'connection error: ' + e.message;
+    $('conn').classList.remove('ok');
+    $('conn-text').textContent = 'connection error: ' + e.message;
+  }
+}
+
+// Fetch per-issue review verdicts for issues currently in review, so
+// reviewer chips can flip to ✓/✗ the moment each verdict lands.
+async function refreshReviewCache() {
+  const next = {};
+  const inReview = (state.lanes || []).filter(l => l.issueId && l.phase === 'review');
+  await Promise.all(inReview.map(async l => {
+    try {
+      next[l.issueId] = await getJSON('/api/issue?id=' + encodeURIComponent(l.issueId));
+    } catch (e) { /* transient; chips just show status dots */ }
+  }));
+  reviewCache = next;
+}
+
+// setProjectLocked flips the project box between an editable input and
+// read-only text. It locks the moment a run is submitted and unlocks
+// again once the run is no longer active, so a new project can be typed.
+function setProjectLocked(locked, text) {
+  const proj = $('project');
+  if (locked) {
+    if (text) proj.value = text;
+    proj.readOnly = true;
+    proj.classList.add('locked');
+    proj.title = proj.value;
+  } else {
+    proj.readOnly = false;
+    proj.classList.remove('locked');
+    proj.removeAttribute('title');
   }
 }
 
 function render() {
   renderPhase();
+  renderQueue();
   renderWorkers();
   renderRoster();
   renderBoard();
+  renderDeploy();
   renderFeed();
 }
 
 function renderPhase() {
+  if (actors.length && workers.length) {
+    $('title').textContent = `agent team · ${actors.length} agents, ${workers.length} workers`;
+  }
   const el = $('phase');
   el.textContent = state.phase;
   el.className = 'phase-badge';
@@ -265,26 +535,110 @@ function renderPhase() {
   else if (state.phase !== 'idle') el.classList.add('active');
   $('start').disabled = !!state.running;
   $('stop').disabled = !state.running;
+  setProjectLocked(!!state.running, state.project);
+  $('tokens').textContent = (state.tokensIn || state.tokensOut)
+    ? `tokens: ${fmtTokens(state.tokensIn)} in · ${fmtTokens(state.tokensOut)} out` : '';
   $('runmsg').textContent = state.error || '';
+
+  // Lane / worker scale controls. Server stays authoritative via 409s;
+  // these disabled states are UX hints from the last polled snapshot.
+  const laneCount = state.laneCount || 1;
+  const maxLanes = state.maxLanes || 8;
+  const draining = (state.lanes || []).some(l => l.draining);
+  $('lane-n').textContent = draining ? `${laneCount} · draining` : String(laneCount);
+  $('lane-rm').disabled = laneCount <= 1;
+  $('lane-add').disabled = laneCount >= maxLanes;
+
+  const wScale = !!state.workerScaling;
+  const wCount = state.workerCount || 0;
+  const idle = state.idleWorkers || 0;
+  const maxW = state.maxWorkers || 16;
+  $('worker-rm').disabled = !wScale || idle === 0 || wCount <= 1;
+  $('worker-add').disabled = !wScale || wCount >= maxW;
 }
 
 function actorById(id) { return actors.find(a => a.id === id); }
 
+// laneOfActor: suffixed actors belong to a lane; shared ones to none.
+function laneOfActor(id) {
+  const m = id.match(/-(\d+)$/);
+  return m ? parseInt(m[1], 10) - 1 : null;
+}
+
+// Roster ordering within a lane (and among the shared coordinators),
+// following the pipeline's natural flow.
+const ROLE_ORDER = ['planner', 'triager', 'builder', 'deployer',
+  'architect', 'coder', 'tester', 'reviewer-quality', 'reviewer-security'];
+function roleRank(id) {
+  const i = ROLE_ORDER.indexOf(id.replace(/-\d+$/, ''));
+  return i === -1 ? ROLE_ORDER.length : i;
+}
+
+// Group the roster by lane (shared coordinators first, then lane 1, 2, …),
+// ordering each group by role so every lane's team reads the same way.
+function rosterOrder(list) {
+  return list.slice().sort((a, b) => {
+    const la = laneOfActor(a.id), lb = laneOfActor(b.id);
+    const ka = la === null ? -1 : la, kb = lb === null ? -1 : lb;
+    return ka - kb || roleRank(a.id) - roleRank(b.id);
+  });
+}
+
+function statusDot(status) {
+  return `<span class="dot ${esc(status || '')}"></span>`;
+}
+
+function agentChip(actorId, verdict) {
+  const a = actorById(actorId);
+  const lane = laneOfActor(actorId);
+  const border = lane !== null ? `style="border-color:${laneColor(lane)}"` : '';
+  let mark = '';
+  if (verdict === true) mark = '<span class="verdict ok">✓</span>';
+  else if (verdict === false) mark = '<span class="verdict no">✗</span>';
+  return `<span class="chip" ${border} title="${esc(actorId)}${a ? ' · ' + esc(a.status) : ''}">
+    ${statusDot(a && a.status)}${esc(actorId)}${mark}</span>`;
+}
+
+// renderQueue shows the worker-permit queue — agent calls blocked
+// waiting for a free worker, in the order they'll be scheduled. The
+// list is server-side empty unless the pool is over-subscribed, so the
+// whole strip stays hidden until lanes actually contend for workers.
+function renderQueue() {
+  const wrap = $('queue-wrap');
+  const pending = state.pending || [];
+  if (!pending.length) { wrap.style.display = 'none'; return; }
+  wrap.style.display = '';
+  let rank = 0;
+  const parts = [];
+  pending.forEach(p => {
+    // A reviewer fan-out queues several actors under one permit request;
+    // fall back to the role name for CD singletons with no actor list.
+    const actors = (p.actors && p.actors.length) ? p.actors : [p.role];
+    actors.forEach(actor => {
+      rank++;
+      parts.push(`<span class="rank">${rank}.</span>${agentChip(actor)}`);
+    });
+  });
+  $('queue').innerHTML = parts.join('');
+  $('queue-note').textContent =
+    `${rank} agent call${rank === 1 ? '' : 's'} queued for a free worker` +
+    ` — pool over-subscribed; lane 1 is served first`;
+}
+
 function renderWorkers() {
   const host = $('workers');
   if (!workers.length) {
-    host.innerHTML = '<span class="empty">no workers visible — is the WorkerPool deployed?</span>';
+    host.innerHTML = '<span class="empty">no workers visible (is the WorkerPool deployed?)</span>';
     return;
   }
   host.innerHTML = workers.map(w => {
-    let slot = '<div class="slot">free — waiting for a resume</div>';
+    let slot = '<div class="slot">Free, awaiting assignment</div>';
     if (w.assignedActor) {
       const a = actorById(w.assignedActor);
-      const since = a ? ago(a.since) : '';
       slot = `<div class="slot occupied">
-        <span class="actor-name">${esc(w.assignedActor)}</span>
+        ${agentChip(w.assignedActor)}
         <span class="badge ${esc(a ? a.status : '')}">${esc(a ? a.status : 'assigned')}</span>
-        <span class="actor-since">${since ? since + ' in state' : ''}</span>
+        <span class="actor-since">${a ? ago(a.since) + ' in state' : ''}</span>
       </div>`;
     }
     return `<div class="worker">
@@ -295,45 +649,224 @@ function renderWorkers() {
   }).join('');
 }
 
+// Shorten provider/model strings for the roster, e.g.
+// "fireworks/accounts/fireworks/models/kimi-k2p6" → "fireworks/kimi-k2p6".
+function shortModel(m) {
+  if (!m) return '';
+  return m
+    .replace(/^fireworks\/accounts\/fireworks\/models\//, 'fireworks/')
+    .replace(/^fireworks\/accounts\/fireworks\/routers\//, 'fireworks/')
+    .replace(/^openai\//, 'openai/')
+    .replace(/^anthropic\//, 'anthropic/');
+}
+
 function renderRoster() {
   const host = $('roster');
   if (!actors.length) return;
-  host.innerHTML = actors.map(a => {
+  host.innerHTML = rosterOrder(actors).map(a => {
     const meta = (state.agents || {})[a.id] || {};
+    const lane = laneOfActor(a.id);
     const bits = [];
+    if (lane !== null) bits.push('lane ' + (lane + 1));
+    if (meta.model) bits.push(shortModel(meta.model));
     if (meta.callsHandled) bits.push(meta.callsHandled + ' call' + (meta.callsHandled > 1 ? 's' : ''));
     if (a.resumes) bits.push(a.resumes + ' resume' + (a.resumes > 1 ? 's' : ''));
+    if (a.lastRunMs) bits.push('last run ' + fmtDur(a.lastRunMs));
     if (meta.historyLen) bits.push('memory ' + meta.historyLen + ' msgs');
-    return `<div class="agent-row">
+    if (meta.tokensIn || meta.tokensOut) bits.push(fmtTokens(meta.tokensIn) + '→' + fmtTokens(meta.tokensOut) + ' tok');
+    const border = lane !== null ? `style="border-left-color:${laneColor(lane)}"` : '';
+    const modelTitle = meta.model ? ` title="${esc(meta.model)}"` : '';
+    return `<div class="agent-row" ${border}>
       <div class="top">
-        <span class="name">${esc(a.id)}</span>
+        <span class="name">${statusDot(a.status)}${esc(a.id)}</span>
         <span class="badge ${esc(a.status)}">${esc(a.status)} ${ago(a.since)}</span>
       </div>
-      <div class="meta">${esc(bits.join(' · ')) || '&nbsp;'}</div>
+      <div class="meta"${modelTitle}>${esc(bits.join(' · ')) || '&nbsp;'}</div>
     </div>`;
   }).join('');
 }
 
+// Todo-column blocked badge: any blockedBy prerequisite that is not
+// yet done/done-waived keeps the issue unclaimable by lanes.
+function issueBlockedBadge(is) {
+  const blockers = is.blockedBy || [];
+  if (!blockers.length) return '';
+  const byId = {};
+  for (const other of (state.issues || [])) byId[other.id] = other;
+  const pending = blockers.filter(id => {
+    const b = byId[id];
+    return !b || (b.status !== 'done' && b.status !== 'done-waived');
+  });
+  if (!pending.length) return '';
+  // Prefer a short "issue #N" label when the id is issue-N-…; otherwise
+  // the raw id. Matches the planner's usual kebab-case scheme.
+  const labels = pending.map(id => {
+    const m = /^issue-(\d+)\b/.exec(id);
+    return m ? 'issue #' + m[1] : id;
+  });
+  return 'Blocked on ' + labels.join(', ');
+}
+
+// Done-column CD badge: mirrors orchestrator issueDeployBadge.
+// Deployed once a successful ship snapshotted this issue; otherwise
+// Building/Deploying while CD is queued or in flight for it.
+function issueDeployBadge(is) {
+  const d = state.deploy;
+  if (!d || !is.doneAt || String(is.doneAt).startsWith('0001')) return '';
+  const done = Date.parse(is.doneAt);
+  if (Number.isNaN(done)) return '';
+  const lastOK = d.lastOkStartedAt && !String(d.lastOkStartedAt).startsWith('0001')
+    ? Date.parse(d.lastOkStartedAt) : 0;
+  if (lastOK && lastOK >= done) return 'Deployed';
+  const started = d.startedAt && !String(d.startedAt).startsWith('0001')
+    ? Date.parse(d.startedAt) : 0;
+  const covered = started && started >= done;
+  const phase = d.phase || '';
+  if (covered) {
+    if (phase === 'building') return 'Building';
+    if (phase === 'deploying' || phase === 'verifying') return 'Deploying';
+  }
+  if (d.pending || phase === 'building' || phase === 'deploying' || phase === 'verifying') {
+    return 'Building';
+  }
+  return '';
+}
+
 function renderBoard() {
-  const cols = {todo: [], 'in-progress': [], review: [], done: []};
+  const laneByIssue = {};
+  for (const l of (state.lanes || [])) {
+    if (l.issueId) laneByIssue[l.issueId] = l;
+  }
+  // Failed issues live in the todo column: they're backlog again,
+  // waiting on an explicit retry.
+  const cols = {todo: [], 'in-progress': [], testing: [], review: [], done: []};
   for (const is of (state.issues || [])) {
     const key = (is.status === 'done' || is.status === 'done-waived') ? 'done'
+      : (is.status === 'failed') ? 'todo'
       : (cols[is.status] ? is.status : 'todo');
     cols[key].push(is);
   }
   for (const [key, list] of Object.entries(cols)) {
+    $('n-' + key).textContent = list.length ? '(' + list.length + ')' : '';
     $('col-' + key).innerHTML = list.map(is => {
-      const current = is.id === state.currentIssueId;
-      const iter = current && state.iteration > 0
-        ? `<div class="iter">revision ${state.iteration} of ${state.maxIterations - 1}</div>` : '';
-      const waived = is.status === 'done-waived' ? ' waived' : '';
-      return `<div class="issue${current ? ' current' : ''}${waived}" onclick="openIssue('${esc(is.id)}')">
-        <div class="id">${esc(is.id)}${waived ? ' · closed with waivers' : ''}</div>
-        <div>${esc(is.title)}</div>${iter}
+      const l = laneByIssue[is.id];
+      let laneLine = '', chips = '', style = '', errLine = '';
+      if (l) {
+        const color = laneColor(l.lane);
+        style = `style="border-left-color:${color}"`;
+        const iterTxt = l.iteration > 0 ? ` · revision ${l.iteration} of ${state.maxIterations - 1}` : '';
+        const drainTag = l.draining ? ' · <span style="color:var(--yellow)">draining</span>' : '';
+        laneLine = `<div class="iter" style="color:${color}">lane ${l.lane + 1}${l.lane === 0 ? ' · top priority' : ''} · ${esc(l.phase)}${iterTxt}${drainTag}</div>`;
+        const cached = reviewCache[is.id];
+        chips = '<div class="chips">' + laneActors(l).map(id => {
+          let verdict;
+          if (l.phase === 'review' && cached && cached.reviews && cached.reviews[id]
+              && cached.reviews[id].iteration === l.iteration) {
+            verdict = cached.reviews[id].approved;
+          }
+          return agentChip(id, verdict);
+        }).join('') + '</div>';
+      }
+      const failed = is.status === 'failed';
+      if (failed) {
+        const err = (state.issueErrors || {})[is.id] || 'step failed';
+        errLine = `<div class="errline">✗ ${esc(err.length > 160 ? err.slice(0, 160) + '…' : err)}</div>
+          <button class="retry-btn" onclick="retryIssue(event, '${esc(is.id)}')">↻ retry</button>`;
+      }
+      const waived = is.status === 'done-waived';
+      const doneCls = (is.status === 'done') ? ' done-card' : '';
+      const depBadge = (is.status === 'done' || is.status === 'done-waived') ? issueDeployBadge(is) : '';
+      const depHTML = depBadge
+        ? `<span class="badge deploy-${esc(depBadge)}" title="continuous deployment">${esc(depBadge)}</span>`
+        : '';
+      const blockedLabel = (!failed && is.status === 'todo') ? issueBlockedBadge(is) : '';
+      const blockedHTML = blockedLabel
+        ? `<span class="badge blocked" title="waiting on prerequisite issue(s) to reach Done">${esc(blockedLabel)}</span>`
+        : '';
+      const badgeHTML = depHTML || blockedHTML;
+      return `<div class="issue${waived ? ' waived' : ''}${doneCls}${failed ? ' failed-card' : ''}" ${style} onclick="openIssue('${esc(is.id)}')">
+        <div class="id-row"><div class="id">${esc(is.id)}${waived ? ' · closed with waivers' : ''}${failed ? ' · failed' : ''}</div>${badgeHTML}</div>
+        <div>${esc(is.title)}</div>${laneLine}${chips}${errLine}
       </div>`;
-    }).join('') || '<span class="empty">—</span>';
+    }).join('') || '<span class="empty">(none)</span>';
   }
   $('doclink').style.display = state.issuesDoc ? '' : 'none';
+  const anyDone = (state.issues || []).some(is => is.status === 'done' || is.status === 'done-waived');
+  $('projlink').style.display = anyDone ? '' : 'none';
+}
+
+// Live-app URL on the dashboard port. Host-based preview.localhost keeps
+// the app at URL root so absolute paths (/api/...) work; /preview/ is a
+// path-prefix fallback for environments where *.localhost does not resolve.
+function previewHostURL() {
+  const port = location.port ? ':' + location.port : '';
+  return location.protocol + '//preview.localhost' + port + '/';
+}
+
+function renderDeploy() {
+  const d = state.deploy;
+  const host = $('cd-section');
+  if (!d) { host.style.display = 'none'; return; }
+  host.style.display = '';
+  const badge = $('cd-phase');
+  badge.textContent = d.phase;
+  badge.className = 'phase-badge';
+  if (d.phase === 'deployed') badge.classList.add('complete');
+  else if (d.phase === 'build-failed' || d.phase === 'deploy-failed' || d.phase === 'unreachable') badge.classList.add('failed');
+  else if (d.phase !== 'idle') badge.classList.add('active');
+
+  const bits = [];
+  if (d.image) bits.push(d.image);
+  if (d.phase === 'deployed' && d.finishedAt && !d.finishedAt.startsWith('0001')) bits.push('live for ' + ago(d.finishedAt));
+  if (d.pending) bits.push('rebuild queued');
+  if (d.buildRepairs) bits.push(`dockerfile repairs ${d.buildRepairs}`);
+  if (d.deployRepairs) bits.push(`manifest repairs ${d.deployRepairs}`);
+  if (d.fixItsFiled) bits.push(`${d.fixItsFiled} fix-it issue(s) filed`);
+  bits.push('click for Dockerfile · manifests · log');
+  $('cd-meta').textContent = bits.join(' · ');
+
+  const prev = $('cd-preview');
+  if (d.phase === 'deployed' && d.service) {
+    prev.style.display = 'flex';
+    const hostLink = $('cd-preview-host');
+    hostLink.href = previewHostURL();
+    hostLink.title = 'Reverse-proxied on this port via Host preview.localhost';
+  } else {
+    prev.style.display = 'none';
+  }
+
+  $('cd-history').innerHTML = (d.history || []).slice(-5).reverse().map(h =>
+    `<span class="chip" title="${esc(h.outcome)} at ${esc(new Date(h.at).toLocaleTimeString())}">
+      ${h.outcome === 'deployed' ? '<span class="verdict ok">✓</span>' : '<span class="verdict no">✗</span>'}
+      ${esc(h.tag)} · ${h.durationSec}s</span>`).join('');
+
+  const failed = d.phase === 'build-failed' || d.phase === 'deploy-failed' || d.phase === 'unreachable';
+  $('cd-error').textContent = failed && d.error ? '✗ ' + d.error : '';
+  const log = $('cd-log');
+  if (failed && d.logTail) {
+    log.textContent = d.logTail;
+    log.style.display = '';
+  } else {
+    log.style.display = 'none';
+  }
+}
+
+async function openDeploy() {
+  let d;
+  try {
+    d = await getJSON('/api/deploy');
+  } catch (e) {
+    return;
+  }
+  $('modal-tabs').style.display = 'none';
+  $('m-title').textContent = 'continuous deployment';
+  $('m-desc').textContent = d.status.image ? 'latest image: ' + d.status.image : 'artifacts of the latest build + deploy attempt';
+  let html = '';
+  if (d.dockerfile) html += `<div class="rev"><span class="who">Dockerfile (written by the builder)</span></div><pre>${esc(d.dockerfile)}</pre>`;
+  if (d.manifests) html += `<div class="rev" style="margin-top:.8em"><span class="who">manifests (written by the deployer)</span></div><pre>${esc(d.manifests)}</pre>`;
+  if (d.buildLog) html += `<div class="rev" style="margin-top:.8em"><span class="who">build log tail</span></div><pre>${esc(d.buildLog)}</pre>`;
+  $('m-body').innerHTML = html || '<span class="empty">nothing built yet; finish an issue first</span>';
+  $('modal').showModal();
 }
 
 function renderFeed() {
@@ -343,7 +876,13 @@ function renderFeed() {
     if (e.text.includes('✓')) cls = ' approve';
     if (e.text.includes('✗')) cls = ' reject';
     const t = new Date(e.at).toLocaleTimeString();
-    return `<div class="ev${cls}"><span class="t">${esc(t)}</span>${esc(e.text)}</div>`;
+    let text = esc(e.text);
+    // Colorize the [lane N] prefix with the lane's accent, and the
+    // CD stage's [cd] tag.
+    text = text.replace(/^\[lane (\d+)\]/, (m, n) =>
+      `<span class="lane-tag" style="color:${laneColor(parseInt(n, 10))}">[lane ${parseInt(n, 10) + 1}]</span>`);
+    text = text.replace(/^\[cd\]/, '<span class="cd-tag">[cd]</span>');
+    return `<div class="ev${cls}"><span class="t">${esc(t)}</span>${text}</div>`;
   }).join('');
 }
 
@@ -354,13 +893,20 @@ async function openIssue(id) {
     return;
   }
   modalTab = 'design';
-  $('m-title').textContent = modalIssue.issue.id + ' — ' + modalIssue.issue.title;
-  $('m-desc').textContent = modalIssue.issue.description;
+  $('m-title').textContent = modalIssue.issue.id + ': ' + modalIssue.issue.title;
+  let desc = modalIssue.issue.description || '';
+  const bb = modalIssue.issue.blockedBy || [];
+  if (bb.length) {
+    desc = 'Blocked on: ' + bb.join(', ') + (desc ? '\n\n' + desc : '');
+  }
+  $('m-desc').textContent = desc;
   renderModal();
   $('modal').showModal();
 }
 
 function renderModal() {
+  // The CD modal hides the tabs; issue-shaped modals restore them.
+  $('modal-tabs').style.display = '';
   for (const b of document.querySelectorAll('dialog .tabs button')) {
     b.classList.toggle('on', b.dataset.tab === modalTab);
   }
@@ -373,8 +919,18 @@ function renderModal() {
       `<div class="rev"><span class="who">${esc(f.path)}</span></div><pre>${esc(f.content)}</pre>`
     ).join('') || '<span class="empty">no files yet</span>';
   } else {
+    let html = '';
+    if (modalIssue.test) {
+      const t = modalIssue.test;
+      html += `<div class="rev">
+        <span class="who">tester</span>
+        ${t.passed ? '<span style="color:var(--green)">✓ ' + esc(t.summary) + '</span>'
+                   : '<span style="color:var(--red)">✗ ' + esc(t.summary) + '</span>'}
+        ${t.output ? `<pre>${esc(t.output)}</pre>` : ''}
+      </div>`;
+    }
     const revs = Object.entries(modalIssue.reviews || {});
-    body.innerHTML = revs.map(([who, r]) =>
+    html += revs.map(([who, r]) =>
       `<div class="rev">
         <span class="who">${esc(who)}</span>
         ${r.approved ? '<span style="color:var(--green)">✓ approved</span>'
@@ -382,12 +938,30 @@ function renderModal() {
         (iteration ${r.iteration})
         ${(r.comments || []).map(c => `<div>· ${esc(c)}</div>`).join('')}
       </div>`
-    ).join('') || '<span class="empty">no reviews yet</span>';
+    ).join('');
+    body.innerHTML = html || '<span class="empty">no checks or reviews yet</span>';
   }
 }
 
 document.querySelectorAll('dialog .tabs button').forEach(b =>
   b.addEventListener('click', () => { modalTab = b.dataset.tab; renderModal(); }));
+
+$('projlink').querySelector('a').addEventListener('click', async (e) => {
+  e.preventDefault();
+  let files = [];
+  try {
+    files = (await getJSON('/api/files')).files || [];
+  } catch (err) {
+    return;
+  }
+  modalIssue = {issue: {id: 'project', title: '', description: ''},
+                design: '', files: files, reviews: {}};
+  modalTab = 'files';
+  $('m-title').textContent = 'built project · ' + files.length + ' file(s)';
+  $('m-desc').textContent = 'The union of all files produced by completed issues (later issues overwrite earlier paths). Download as tar.gz to build and run it.';
+  renderModal();
+  $('modal').showModal();
+});
 
 $('doclink').addEventListener('click', (e) => {
   e.preventDefault();
@@ -408,13 +982,90 @@ $('start').addEventListener('click', async () => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({project: $('project').value}),
     });
-    if (!r.ok) $('runmsg').textContent = (await r.json()).error || 'start failed';
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { $('runmsg').textContent = j.error || 'start failed'; return; }
+    // Lock the box right away (server resolved a blank input to the
+    // default project); the 1s poll keeps it in sync from here.
+    setProjectLocked(true, j.project);
   } catch (e) {
     $('runmsg').textContent = e.message;
   }
 });
 
 $('stop').addEventListener('click', () => fetch('/api/stop', {method: 'POST'}));
+
+async function retryIssue(ev, id) {
+  ev.stopPropagation();
+  await fetch('/api/issue/retry', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({id}),
+  });
+}
+
+$('feedback-btn').addEventListener('click', async () => {
+  const feedback = $('feedback').value.trim();
+  if (!feedback) return;
+  const btn = $('feedback-btn');
+  btn.disabled = true;
+  btn.textContent = 'planning…';
+  try {
+    const r = await fetch('/api/feedback', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({feedback}),
+    });
+    if (r.ok) $('feedback').value = '';
+    else $('runmsg').textContent = (await r.json()).error || 'feedback failed';
+  } finally {
+    // Drafted issues land via polling; the feed narrates progress.
+    setTimeout(() => { btn.disabled = false; btn.textContent = 'send feedback'; }, 1500);
+  }
+});
+$('feedback').addEventListener('keydown', (e) => {
+  // Ctrl/Cmd+Enter submits; plain Enter keeps multi-line editing.
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    $('feedback-btn').click();
+  }
+});
+
+async function postScale(url, errEl) {
+  const r = await fetch(url, {method: 'POST'});
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (!r.ok) {
+    if (errEl) errEl.textContent = j.error || 'request failed';
+    else $('runmsg').textContent = j.error || 'request failed';
+  } else if (errEl) {
+    errEl.textContent = '';
+  }
+}
+
+$('lane-add').addEventListener('click', async () => {
+  const btn = $('lane-add');
+  btn.disabled = true;
+  try { await postScale('/api/lanes/add'); }
+  finally { setTimeout(() => { if (state) renderPhase(); }, 800); }
+});
+$('lane-rm').addEventListener('click', async () => {
+  const btn = $('lane-rm');
+  btn.disabled = true;
+  try { await postScale('/api/lanes/remove'); }
+  finally { setTimeout(() => { if (state) renderPhase(); }, 800); }
+});
+$('worker-add').addEventListener('click', async () => {
+  const btn = $('worker-add');
+  btn.disabled = true;
+  try { await postScale('/api/workers/add', $('worker-msg')); }
+  finally { setTimeout(() => { if (state) renderPhase(); }, 800); }
+});
+$('worker-rm').addEventListener('click', async () => {
+  const btn = $('worker-rm');
+  btn.disabled = true;
+  try { await postScale('/api/workers/remove', $('worker-msg')); }
+  finally { setTimeout(() => { if (state) renderPhase(); }, 800); }
+});
 
 const modal = $('modal');
 tick();

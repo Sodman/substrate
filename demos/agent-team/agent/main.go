@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The agent-team workload: one binary, role selected by the ROLE env
-// var baked into each ActorTemplate. Serves POST /work (one pipeline
-// step per request, answered by the Claude Messages API) and GET
-// /readyz. Conversation history and counters live in process RAM and
-// survive suspend/resume via the substrate checkpoint — a reviewer on
-// iteration 2 still remembers what it flagged on iteration 1.
+// The agent-team LLM workload: one binary, role selected by the ROLE
+// env var baked into each ActorTemplate. Serves POST /work (one
+// pipeline step per request, answered by the configured LLM provider)
+// and GET /readyz. Conversation history and counters live in process
+// RAM and survive suspend/resume via the substrate checkpoint, so a
+// reviewer on iteration 2 still remembers what it flagged on
+// iteration 1.
 //
 // After each response the agent lingers briefly and then suspends
 // itself (the zero-idle pattern from demos/agent-secret), freeing its
@@ -27,52 +28,44 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/agent-substrate/substrate/demos/agent-team/internal/protocol"
-	"github.com/agent-substrate/substrate/internal/resources"
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
+	"github.com/agent-substrate/substrate/demos/agent-team/internal/zeroidle"
 )
 
 const (
-	actorIDFile = "/run/ate/actor-id"
 	// Keep the resident conversation bounded so long runs don't grow
 	// request tokens without limit. Must be even (user/assistant pairs).
 	maxHistoryMessages = 16
-	workTimeout        = 170 * time.Second
+	// Individual stored turns are clipped too: a coder turn can carry
+	// a whole project's files, and history exists for continuity (what
+	// was discussed), not as the source of truth (each request already
+	// arrives with full context).
+	maxHistoryEntryBytes = 8192
+	workTimeout          = 290 * time.Second
 )
 
 type server struct {
-	role         string
-	kind         string
-	llm          llmClient
-	suspendAfter time.Duration
-
-	// inflight and generation coordinate self-suspension: suspend only
-	// when no request is being served and none arrived after ours.
-	inflight   atomic.Int64
-	generation atomic.Int64
+	role  string
+	model string // provider/model from llm.describe(), fixed at boot
+	llm   llmClient
+	idle  *zeroidle.Suspender
 
 	// Resident state, preserved across suspend/resume by the checkpoint.
-	mu               sync.Mutex
-	history          []chatMessage
-	callsHandled     int
-	resumes          int
-	suspendRequested bool
+	mu           sync.Mutex
+	history      []chatMessage
+	callsHandled int
+	tokensIn     int
+	tokensOut    int
 }
 
 func main() {
@@ -96,10 +89,10 @@ func main() {
 	}
 
 	s := &server{
-		role:         role,
-		kind:         protocol.KindForRole(role),
-		llm:          llm,
-		suspendAfter: suspendAfter,
+		role:  role,
+		model: llm.describe(),
+		llm:   llm,
+		idle:  &zeroidle.Suspender{After: suspendAfter, Name: role},
 	}
 
 	mux := http.NewServeMux()
@@ -128,35 +121,36 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func clipHistoryEntry(s string) string {
+	if len(s) <= maxHistoryEntryBytes {
+		return s
+	}
+	return s[:maxHistoryEntryBytes] + "\n…[earlier content truncated in memory]"
+}
+
 func (s *server) handleWork(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
 
-	s.inflight.Add(1)
-	defer s.inflight.Add(-1)
-	gen := s.generation.Add(1)
+	// Arm the zero-idle timer on EVERY response path: an error-ending
+	// call must not strand the actor RUNNING on a worker forever.
+	gen := s.idle.BeginRequest()
+	atespace, actorID := zeroidle.Identity(r)
+	defer s.idle.EndRequest(atespace, actorID, gen)
 
 	var req protocol.WorkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, http.StatusBadRequest, fmt.Errorf("decode request: %w", err))
 		return
 	}
-	if req.Kind != s.kind {
-		s.writeError(w, http.StatusBadRequest, fmt.Errorf("role %s handles kind %q, got %q", s.role, s.kind, req.Kind))
+	if !slices.Contains(protocol.KindsForRole(s.role), req.Kind) {
+		s.writeError(w, http.StatusBadRequest, fmt.Errorf("role %s handles kinds %v, got %q", s.role, protocol.KindsForRole(s.role), req.Kind))
 		return
 	}
 
-	atespace, actorID := s.identity(r)
-
-	// A request arriving after we asked to be suspended means the
-	// checkpoint/restore cycle completed under us: count the resume.
 	s.mu.Lock()
-	if s.suspendRequested {
-		s.resumes++
-		s.suspendRequested = false
-	}
 	s.callsHandled++
 	history := slices.Clone(s.history)
 	s.mu.Unlock()
@@ -170,10 +164,14 @@ func (s *server) handleWork(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), workTimeout)
 	defer cancel()
 
+	// Agent-level work failures return 422: they are deterministic
+	// enough that the orchestrator should contain them (mark the issue
+	// failed for an explicit retry) rather than hammer retries.
 	msgs := append(history, chatMessage{Role: "user", Content: userMsg})
-	reply, err := s.llm.complete(ctx, systemPrompt(s.role), msgs)
+	reply, usage, err := s.llm.complete(ctx, systemPrompt(s.role, req.Kind), msgs)
+	s.addUsage(usage)
 	if err != nil {
-		s.writeError(w, http.StatusBadGateway, fmt.Errorf("llm call: %w", err))
+		s.writeError(w, http.StatusUnprocessableEntity, fmt.Errorf("llm call: %w", err))
 		return
 	}
 
@@ -187,113 +185,61 @@ func (s *server) handleWork(w http.ResponseWriter, r *http.Request) {
 			chatMessage{Role: "user", Content: fmt.Sprintf(
 				"Your reply could not be parsed (%v). Reply again with ONLY the JSON object, no other text.", err)},
 		)
-		reply, err = s.llm.complete(ctx, systemPrompt(s.role), repairMsgs)
+		var repairUsage tokenUsage
+		reply, repairUsage, err = s.llm.complete(ctx, systemPrompt(s.role, req.Kind), repairMsgs)
+		s.addUsage(repairUsage)
 		if err != nil {
-			s.writeError(w, http.StatusBadGateway, fmt.Errorf("llm repair call: %w", err))
+			s.writeError(w, http.StatusUnprocessableEntity, fmt.Errorf("llm repair call: %w", err))
 			return
 		}
 		if resp, err = parseResult(req.Kind, reply); err != nil {
-			s.writeError(w, http.StatusBadGateway, fmt.Errorf("parse repaired reply: %w", err))
+			s.writeError(w, http.StatusUnprocessableEntity, fmt.Errorf("parse repaired reply: %w", err))
 			return
 		}
 	}
 
 	s.mu.Lock()
 	s.history = append(s.history,
-		chatMessage{Role: "user", Content: userMsg},
-		chatMessage{Role: "assistant", Content: reply},
+		chatMessage{Role: "user", Content: clipHistoryEntry(userMsg)},
+		chatMessage{Role: "assistant", Content: clipHistoryEntry(reply)},
 	)
 	if len(s.history) > maxHistoryMessages {
 		s.history = s.history[len(s.history)-maxHistoryMessages:]
 	}
-	resp.Agent = protocol.AgentMeta{
-		Role:         s.role,
-		ActorID:      actorID,
-		CallsHandled: s.callsHandled,
-		Resumes:      s.resumes,
-		HistoryLen:   len(s.history),
-	}
+	resp.Agent = s.metaLocked(actorID)
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, resp)
-	s.scheduleSelfSuspend(atespace, actorID, gen)
 }
 
-// identity resolves this actor's (atespace, id). The router preserves
-// the mesh Host header, which carries both; the identity mount plus
-// the ATESPACE env var are the fallback. Empty results just disable
-// self-suspension (e.g. plain local runs).
-func (s *server) identity(r *http.Request) (atespace, actorID string) {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if space, id, err := resources.ParseActorDNSName(host); err == nil {
-		return space, id
-	}
-	if data, err := os.ReadFile(actorIDFile); err == nil {
-		return os.Getenv("ATESPACE"), strings.TrimSpace(string(data))
-	}
-	return "", ""
-}
-
-// scheduleSelfSuspend arms the zero-idle timer: after suspendAfter of
-// quiet (no in-flight and no newer request), ask the control plane to
-// checkpoint us. The response has already been written; the router
-// resumes us on the next request.
-func (s *server) scheduleSelfSuspend(atespace, actorID string, gen int64) {
-	if s.suspendAfter <= 0 || atespace == "" || actorID == "" {
+func (s *server) addUsage(u tokenUsage) {
+	if u.In == 0 && u.Out == 0 {
 		return
 	}
-	go func() {
-		time.Sleep(s.suspendAfter)
-		if s.inflight.Load() > 0 || s.generation.Load() != gen {
-			return
-		}
-		s.suspendSelf(atespace, actorID)
-	}()
-}
-
-func (s *server) suspendSelf(atespace, actorID string) {
-	apiAddr := envOr("ATE_API_ADDR", "api.ate-system.svc.cluster.local:443")
-
-	creds := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})
-	conn, err := grpc.NewClient(apiAddr, grpc.WithTransportCredentials(creds))
-	if err != nil {
-		log.Printf("self-suspend: connect to ate api: %v", err)
-		return
-	}
-	defer conn.Close()
-
-	// Flag before the call: the suspend checkpoint freezes us at (or
-	// right after) this line, and the flag must already be in RAM.
 	s.mu.Lock()
-	s.suspendRequested = true
+	s.tokensIn += u.In
+	s.tokensOut += u.Out
 	s.mu.Unlock()
+}
 
-	log.Printf("%s: idle, requesting self-suspension of %s/%s", s.role, atespace, actorID)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_, err = ateapipb.NewControlClient(conn).SuspendActor(ctx, &ateapipb.SuspendActorRequest{
-		ActorRef: &ateapipb.ActorRef{Atespace: atespace, Name: actorID},
-	})
-	if err != nil {
-		log.Printf("self-suspend failed: %v", err)
-		s.mu.Lock()
-		s.suspendRequested = false
-		s.mu.Unlock()
+// metaLocked builds the AgentMeta snapshot. Caller holds s.mu.
+func (s *server) metaLocked(actorID string) protocol.AgentMeta {
+	return protocol.AgentMeta{
+		Role:         s.role,
+		ActorID:      actorID,
+		CallsHandled: s.callsHandled,
+		Resumes:      s.idle.Resumes(),
+		HistoryLen:   len(s.history),
+		TokensIn:     s.tokensIn,
+		TokensOut:    s.tokensOut,
+		Model:        s.model,
 	}
 }
 
 func (s *server) writeError(w http.ResponseWriter, status int, err error) {
 	log.Printf("%s: %v", s.role, err)
 	s.mu.Lock()
-	meta := protocol.AgentMeta{
-		Role:         s.role,
-		CallsHandled: s.callsHandled,
-		Resumes:      s.resumes,
-		HistoryLen:   len(s.history),
-	}
+	meta := s.metaLocked("")
 	s.mu.Unlock()
 	writeJSON(w, status, &protocol.WorkResponse{Error: err.Error(), Agent: meta})
 }

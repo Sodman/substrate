@@ -12,12 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A team of 7 LLM coding agents (planner, triager, architect, coder and
-# three reviewers) sharing a 4-pod WorkerPool — 7:4 oversubscription, so
-# substrate must suspend idle agents and resume them on demand. All 7
-# ActorTemplates run the same ko-built agent binary and differ only in
-# their ROLE env var. The orchestrator Deployment drives the pipeline
-# and serves the demo dashboard.
+# A team of coding agents (planner, triager, architect, coder, two
+# reviewers, builder, and deployer — all LLM-backed — plus an executing
+# tester) shares a WorkerPool, so substrate has to suspend idle agents
+# and resume them on demand. Lane count and worker replicas both start
+# modest and are live-scalable from the dashboard. The eight LLM
+# ActorTemplates run the same ko-built agent binary and differ in ROLE
+# and MODEL (planner / architect / builder / deployer can use different
+# models). The tester template runs a toolchain image that builds and
+# tests the generated code in its own sandbox. The orchestrator
+# Deployment drives the pipeline, serves the demo dashboard, and runs
+# the continuous-deployment stage: every completed issue is rebuilt
+# into an image (builder-written Dockerfile executed by a kaniko Job)
+# and rolled out to this namespace (deployer-written manifests,
+# sanitized and server-side-applied).
 
 apiVersion: v1
 kind: Namespace
@@ -26,9 +34,10 @@ metadata:
 
 ---
 
-# Holds whichever provider key was supplied at deploy time; the agent
-# picks its provider from the env var name (OPENAI_API_KEY or
-# ANTHROPIC_API_KEY) the install script substitutes into ${LLM_KEY_ENV}.
+# Holds every provider key supplied at deploy time (empty string when a
+# key was not set). Agents receive all three env vars; newLLMClientFromEnv
+# skips empty keys and routes Claude MODEL values to Anthropic even when
+# a cheaper Fireworks/OpenAI key is also present (planner on Opus).
 apiVersion: v1
 kind: Secret
 metadata:
@@ -36,7 +45,9 @@ metadata:
   namespace: agent-team-demo
 type: Opaque
 stringData:
-  api-key: "${LLM_API_KEY}"
+  fireworks-api-key: "${FIREWORKS_API_KEY_VALUE}"
+  openai-api-key: "${OPENAI_API_KEY_VALUE}"
+  anthropic-api-key: "${ANTHROPIC_API_KEY_VALUE}"
 
 ---
 
@@ -71,10 +82,11 @@ roleRef:
 
 ---
 
-# 4 worker replicas for 7 agents — enough multiplex pressure to keep
-# suspend/resume visible on the dashboard, with one slot of headroom
-# above the pipeline's peak concurrency (the 3-reviewer fan-out) so a
-# still-suspending agent never stalls the next step.
+# 4 worker replicas for the 1-lane default: peak concurrency is the
+# 2-reviewer fan-out plus a still-suspending agent mid-transition plus
+# one CD (builder/deployer) permit. Both the lane count and the worker
+# pool are live-scalable from the dashboard; re-applying this template
+# resets replicas to 4.
 apiVersion: ate.dev/v1alpha1
 kind: WorkerPool
 metadata:
@@ -109,16 +121,26 @@ spec:
     - name: PORT
       value: "80"
     - name: MODEL
-      value: "${AGENT_MODEL}"
+      value: "${AGENT_MODEL_PLANNER}"
     - name: SUSPEND_AFTER_SECONDS
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -153,11 +175,21 @@ spec:
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -187,16 +219,26 @@ spec:
     - name: PORT
       value: "80"
     - name: MODEL
-      value: "${AGENT_MODEL}"
+      value: "${AGENT_MODEL_ARCHITECT}"
     - name: SUSPEND_AFTER_SECONDS
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -231,11 +273,21 @@ spec:
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -270,11 +322,21 @@ spec:
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -283,37 +345,33 @@ spec:
 
 ---
 
+# The tester is not an LLM: it executes the produced code inside its
+# gVisor sandbox with real toolchains (Dockerfile-based image with go,
+# node, and python), so it needs no model or API key.
 apiVersion: ate.dev/v1alpha1
 kind: ActorTemplate
 metadata:
-  name: reviewer-completeness
+  name: tester
   namespace: agent-team-demo
 spec:
   pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
   containers:
-  - name: agent
-    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
-    command: ["/ko-app/agent"]
+  - name: tester
+    image: ${TESTER_IMAGE}
+    # The OCI spec's args come from this command; the image's
+    # ENTRYPOINT is not consulted (see cmd/atelet/oci.go).
+    command: ["/usr/local/bin/tester"]
     readyz:
       httpGet:
         path: /readyz
         port: 80
     env:
-    - name: ROLE
-      value: "reviewer-completeness"
     - name: PORT
       value: "80"
-    - name: MODEL
-      value: "${AGENT_MODEL}"
     - name: SUSPEND_AFTER_SECONDS
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
-      valueFrom:
-        secretKeyRef:
-          name: llm-api-key
-          key: api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -348,11 +406,21 @@ spec:
       value: "5"
     - name: ATESPACE
       value: "agent-team"
-    - name: ${LLM_KEY_ENV}
+    - name: FIREWORKS_API_KEY
       valueFrom:
         secretKeyRef:
           name: llm-api-key
-          key: api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
   workerSelector:
     matchLabels:
       workload: agent-team
@@ -361,9 +429,175 @@ spec:
 
 ---
 
+# The builder owns the project's Dockerfile: it writes it from the
+# merged project files and revises it when a container build fails.
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: builder
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "builder"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL_BUILDER}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: FIREWORKS_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+# The deployer owns the Kubernetes manifests for the built image; the
+# orchestrator sanitizes (kind allowlist, namespace pin, image rewrite)
+# and applies whatever it produces.
+apiVersion: ate.dev/v1alpha1
+kind: ActorTemplate
+metadata:
+  name: deployer
+  namespace: agent-team-demo
+spec:
+  pauseImage: "registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+  containers:
+  - name: agent
+    image: ko://github.com/agent-substrate/substrate/demos/agent-team/agent
+    command: ["/ko-app/agent"]
+    readyz:
+      httpGet:
+        path: /readyz
+        port: 80
+    env:
+    - name: ROLE
+      value: "deployer"
+    - name: PORT
+      value: "80"
+    - name: MODEL
+      value: "${AGENT_MODEL_DEPLOYER}"
+    - name: SUSPEND_AFTER_SECONDS
+      value: "5"
+    - name: ATESPACE
+      value: "agent-team"
+    - name: FIREWORKS_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: fireworks-api-key
+    - name: OPENAI_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: openai-api-key
+    - name: ANTHROPIC_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: llm-api-key
+          key: anthropic-api-key
+  workerSelector:
+    matchLabels:
+      workload: agent-team
+  snapshotsConfig:
+    location: gs://${BUCKET_NAME}/agent-team-demo/
+
+---
+
+# The continuous-deployment stage needs real Kubernetes API access:
+# build contexts ship as ConfigMaps, images build in kaniko Jobs,
+# post-rollout HTTP probes run as short-lived curl Jobs (same
+# jobs/pods/pods-log verbs — no extra RBAC), and the produced app is
+# server-side-applied as a Deployment/Service in this namespace.
+# Namespace-scoped Role only — worst case is a broken demo app inside
+# agent-team-demo.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-team-orchestrator
+  namespace: agent-team-demo
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-team-cd
+  namespace: agent-team-demo
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create", "get", "list", "delete"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["create", "get", "list", "watch", "delete"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "patch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["create", "get", "list", "watch", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["create", "get", "list", "watch", "patch", "delete"]
+# Dashboard worker scaling: get+patch WorkerPool.spec.replicas, and
+# patch pods to steer scale-down via pod-deletion-cost.
+- apiGroups: ["ate.dev"]
+  resources: ["workerpools"]
+  verbs: ["get", "patch"]
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-team-cd
+  namespace: agent-team-demo
+subjects:
+- kind: ServiceAccount
+  name: agent-team-orchestrator
+  namespace: agent-team-demo
+roleRef:
+  kind: Role
+  name: agent-team-cd
+  apiGroup: rbac.authorization.k8s.io
+
+---
+
 # The orchestrator drives the pipeline (through the atenet router) and
-# serves the demo dashboard. It is a plain Deployment — the whole point
-# is the contrast with the actors it orchestrates.
+# serves the demo dashboard. It is a plain Deployment, which is the
+# point: it contrasts with the actors it orchestrates.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -381,6 +615,7 @@ spec:
       labels:
         app: agent-team-orchestrator
     spec:
+      serviceAccountName: agent-team-orchestrator
       containers:
       - name: orchestrator
         image: ko://github.com/agent-substrate/substrate/demos/agent-team/orchestrator
@@ -395,6 +630,17 @@ spec:
           value: "agent-team"
         - name: DEMO_NAMESPACE
           value: "agent-team-demo"
+        - name: PARALLEL_ISSUES
+          value: "1"
+        - name: CD_ENABLED
+          value: "true"
+        # kaniko pushes over the docker network (plain HTTP); the
+        # kubelet pulls the same registry through the containerd
+        # mirror name (see hack/create-kind-cluster.sh).
+        - name: REGISTRY_PUSH
+          value: "${CD_REGISTRY_PUSH}"
+        - name: REGISTRY_PULL
+          value: "${CD_REGISTRY_PULL}"
         ports:
         - containerPort: 8090
         readinessProbe:

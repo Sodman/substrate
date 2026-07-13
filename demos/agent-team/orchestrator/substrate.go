@@ -41,14 +41,17 @@ import (
 
 const (
 	rpcTimeout = 10 * time.Second
-	// LLM calls dominate agent latency; the router also absorbs a
-	// cold resume before the request reaches the workload.
-	agentCallTimeout = 180 * time.Second
+	// LLM calls dominate agent latency (reasoning models can spend
+	// minutes thinking before answering), and the router also absorbs
+	// a cold resume before the request reaches the workload. Must stay
+	// above the agent's own work deadline (290s) so agents time out
+	// first and report a clean error.
+	agentCallTimeout = 300 * time.Second
 	// Transient failures (a resume finding no free worker while
 	// another agent is still checkpointing, transport blips) are
-	// retried until this budget runs out — they delay a step, never
-	// kill the run.
-	agentCallBudget       = 5 * time.Minute
+	// retried until this budget runs out. They delay a step; they
+	// never kill the run.
+	agentCallBudget       = 10 * time.Minute
 	agentCallRetryBackoff = 3 * time.Second
 	// Golden snapshots can take minutes to build after the templates
 	// are applied; bootstrap patiently retries CreateActor.
@@ -72,7 +75,8 @@ type substrateClient struct {
 }
 
 // actorView is the dashboard's per-actor state, enriched with
-// poll-diffed data ateapi doesn't expose (time-in-state, resume count).
+// poll-diffed data ateapi doesn't expose (time-in-state, resume count,
+// last active-run duration).
 type actorView struct {
 	ID       string    `json:"id"`
 	Template string    `json:"template"`
@@ -80,7 +84,14 @@ type actorView struct {
 	Pod      string    `json:"pod"`
 	Since    time.Time `json:"since"`
 	Resumes  int       `json:"resumes"`
-	LastSeen time.Time `json:"-"`
+	// LastRunMs is how long the actor spent RUNNING the last time it was
+	// active, before it suspended again (0 until it has completed one
+	// run). Quantized to the 1s poll interval.
+	LastRunMs int64     `json:"lastRunMs"`
+	LastSeen  time.Time `json:"-"`
+	// runStart marks when the actor last entered RUNNING; used to
+	// compute LastRunMs when it leaves. Unexported: never serialized.
+	runStart time.Time
 }
 
 // workerView is the dashboard's per-worker (warm pod) state.
@@ -133,10 +144,10 @@ func privateSelfIP() string {
 
 func (c *substrateClient) close() { _ = c.conn.Close() }
 
-// bootstrap creates the demo atespace and one actor per role, retrying
-// until the golden snapshots are ready. AlreadyExists is success — the
-// orchestrator may restart across runs.
-func (c *substrateClient) bootstrap(ctx context.Context, onEvent func(string)) error {
+// bootstrap creates the demo atespace and the given (actorID,
+// templateName) set, retrying until the golden snapshots are ready.
+// AlreadyExists is success: the orchestrator may restart across runs.
+func (c *substrateClient) bootstrap(ctx context.Context, actors [][2]string, onEvent func(string)) error {
 	ctx, cancel := context.WithTimeout(ctx, bootstrapTimeout)
 	defer cancel()
 
@@ -148,19 +159,19 @@ func (c *substrateClient) bootstrap(ctx context.Context, onEvent func(string)) e
 	}
 	onEvent("atespace " + c.atespace + " ready")
 
-	for _, role := range protocol.Roles {
-		role := role
-		if err := c.retryUntilReady(ctx, "actor "+role, func(rctx context.Context) error {
+	for _, pair := range actors {
+		actorID, template := pair[0], pair[1]
+		if err := c.retryUntilReady(ctx, "actor "+actorID, func(rctx context.Context) error {
 			_, err := c.control.CreateActor(rctx, &ateapipb.CreateActorRequest{
-				ActorRef:               &ateapipb.ActorRef{Atespace: c.atespace, Name: role},
+				ActorRef:               &ateapipb.ActorRef{Atespace: c.atespace, Name: actorID},
 				ActorTemplateNamespace: c.namespace,
-				ActorTemplateName:      role,
+				ActorTemplateName:      template,
 			})
 			return err
 		}); err != nil {
 			return err
 		}
-		onEvent("actor " + role + " ready")
+		onEvent("actor " + actorID + " ready")
 	}
 	return nil
 }
@@ -194,7 +205,7 @@ func (c *substrateClient) retryUntilReady(ctx context.Context, what string, op f
 // and router-level 5xx (e.g. a resume finding no free worker while a
 // previous agent is still checkpointing) are retried until the call
 // budget runs out; agent-level errors are not.
-func (c *substrateClient) callAgent(ctx context.Context, role string, req *protocol.WorkRequest) (*protocol.WorkResponse, error) {
+func (c *substrateClient) callAgent(ctx context.Context, actorID string, req *protocol.WorkRequest) (*protocol.WorkResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -216,7 +227,7 @@ func (c *substrateClient) callAgent(ctx context.Context, role string, req *proto
 		// Per-attempt deadline: the outer budget may span several
 		// attempts, but a single proxied LLM call gets its usual cap.
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, agentCallTimeout)
-		resp, retryable, err := c.callAgentOnce(attemptCtx, role, body)
+		resp, retryable, err := c.callAgentOnce(attemptCtx, actorID, body)
 		attemptCancel()
 		if err == nil {
 			return resp, nil
@@ -225,22 +236,22 @@ func (c *substrateClient) callAgent(ctx context.Context, role string, req *proto
 			return nil, err
 		}
 		lastErr = err
-		log.Printf("callAgent %s attempt %d (retrying): %v", role, attempt, err)
+		log.Printf("callAgent %s attempt %d (retrying): %v", actorID, attempt, err)
 	}
 }
 
-func (c *substrateClient) callAgentOnce(ctx context.Context, role string, body []byte) (*protocol.WorkResponse, bool, error) {
+func (c *substrateClient) callAgentOnce(ctx context.Context, actorID string, body []byte) (*protocol.WorkResponse, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"http://"+c.atenetAddr+"/work", bytes.NewReader(body))
 	if err != nil {
 		return nil, false, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	// The router's Envoy route has a 10s upstream timeout — far
+	// The router's Envoy route has a 10s upstream timeout, far
 	// shorter than an LLM call. Envoy honors this per-request
 	// override only for requests it classifies as internal, and
 	// with use_remote_address unset that classification comes
-	// from X-Forwarded-For — so stamp our own (RFC1918 pod) IP.
+	// from X-Forwarded-For, so stamp our own (RFC1918 pod) IP.
 	httpReq.Header.Set("x-envoy-upstream-rq-timeout-ms",
 		fmt.Sprintf("%d", agentCallTimeout.Milliseconds()))
 	if c.selfIP != "" {
@@ -248,29 +259,39 @@ func (c *substrateClient) callAgentOnce(ctx context.Context, role string, body [
 	}
 	// The mesh Host header is the actor address; the router does
 	// the rest (resolve, resume if suspended, proxy).
-	httpReq.Host = resources.ActorDNSName(c.atespace, role)
+	httpReq.Host = resources.ActorDNSName(c.atespace, actorID)
 
 	httpResp, err := c.hc.Do(httpReq)
 	if err != nil {
-		return nil, true, fmt.Errorf("call %s: %w", role, err)
+		return nil, true, fmt.Errorf("call %s: %w", actorID, err)
 	}
 
 	respBody, readErr := io.ReadAll(httpResp.Body)
 	_ = httpResp.Body.Close()
 	if readErr != nil {
-		return nil, true, fmt.Errorf("call %s: read response: %w", role, readErr)
+		return nil, true, fmt.Errorf("call %s: read response: %w", actorID, readErr)
 	}
 
 	if httpResp.StatusCode >= 500 {
-		return nil, true, fmt.Errorf("call %s: status %d: %s", role, httpResp.StatusCode, truncate(string(respBody), 300))
+		return nil, true, fmt.Errorf("call %s: status %d: %s", actorID, httpResp.StatusCode, truncate(string(respBody), 300))
+	}
+	// 404 from the router usually means the actor was never created
+	// (e.g. a lane was added before its actors were bootstrapped).
+	// Surface the body so the dashboard error is actionable.
+	if httpResp.StatusCode == http.StatusNotFound {
+		return nil, false, fmt.Errorf("call %s: status 404: %s", actorID, truncate(string(respBody), 300))
+	}
+	if httpResp.StatusCode >= 400 {
+		return nil, false, fmt.Errorf("call %s: status %d: %s", actorID, httpResp.StatusCode, truncate(string(respBody), 300))
 	}
 
 	var workResp protocol.WorkResponse
 	if err := json.Unmarshal(respBody, &workResp); err != nil {
-		return nil, false, fmt.Errorf("call %s: decode response (status %d): %w", role, httpResp.StatusCode, err)
+		return nil, false, fmt.Errorf("call %s: decode response (status %d): %w; body=%s",
+			actorID, httpResp.StatusCode, err, truncate(string(respBody), 200))
 	}
 	if workResp.Error != "" {
-		return nil, false, fmt.Errorf("agent %s: %s", role, workResp.Error)
+		return nil, false, fmt.Errorf("agent %s: %s", actorID, workResp.Error)
 	}
 	return &workResp, false, nil
 }
@@ -278,14 +299,14 @@ func (c *substrateClient) callAgentOnce(ctx context.Context, role string, body [
 // suspendActor asks the control plane to checkpoint an actor now.
 // Best-effort: used to free a worker ahead of the reviewer fan-out
 // without waiting out the agent's self-suspend linger.
-func (c *substrateClient) suspendActor(ctx context.Context, role string) {
+func (c *substrateClient) suspendActor(ctx context.Context, actorID string) {
 	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 	_, err := c.control.SuspendActor(rctx, &ateapipb.SuspendActorRequest{
-		ActorRef: &ateapipb.ActorRef{Atespace: c.atespace, Name: role},
+		ActorRef: &ateapipb.ActorRef{Atespace: c.atespace, Name: actorID},
 	})
 	if err != nil && status.Code(err) != codes.FailedPrecondition {
-		log.Printf("suspend %s (best-effort): %v", role, err)
+		log.Printf("suspend %s (best-effort): %v", actorID, err)
 	}
 }
 
@@ -324,19 +345,38 @@ func (c *substrateClient) poll(ctx context.Context) {
 			v = &actorView{ID: id, Since: now}
 			c.actors[id] = v
 		}
-		if v.Status != st {
-			// Entering RESUMING (or waking straight to RUNNING from
-			// SUSPENDED between polls) is one observed resume.
-			if st == "Resuming" || (v.Status == "Suspended" && st == "Running") {
-				v.Resumes++
-			}
-			v.Status = st
-			v.Since = now
-		}
+		applyActorStatus(v, st, now)
 		v.Template = a.GetActorTemplateName()
 		v.Pod = a.GetAteomPodName()
 		v.LastSeen = now
 	}
+}
+
+// applyActorStatus folds one polled status into an actor's view,
+// diffing against the previous poll. It counts observed resumes and
+// records how long the actor spent RUNNING the last time it was active
+// (LastRunMs), stamped from runStart when it enters RUNNING and closed
+// out when it next leaves. now is the poll timestamp; a run shorter
+// than the poll interval may go unobserved, but agent LLM calls run for
+// tens of seconds so this is essentially always caught. No-op when the
+// status is unchanged.
+func applyActorStatus(v *actorView, st string, now time.Time) {
+	if v.Status == st {
+		return
+	}
+	// Entering RESUMING (or waking straight to RUNNING from SUSPENDED
+	// between polls) is one observed resume.
+	if st == "Resuming" || (v.Status == "Suspended" && st == "Running") {
+		v.Resumes++
+	}
+	switch {
+	case st == "Running":
+		v.runStart = now
+	case v.Status == "Running" && !v.runStart.IsZero():
+		v.LastRunMs = now.Sub(v.runStart).Milliseconds()
+	}
+	v.Status = st
+	v.Since = now
 }
 
 // actorSnapshot returns the dashboard view of all demo actors.
@@ -347,7 +387,19 @@ func (c *substrateClient) actorSnapshot() []actorView {
 	for _, v := range c.actors {
 		out = append(out, *v)
 	}
-	sort.Slice(out, func(i, j int) bool { return roleOrder(out[i].ID) < roleOrder(out[j].ID) })
+	// Pipeline order first, lane second: planner, triager, then
+	// architect-1, architect-2, coder-1, …
+	sort.Slice(out, func(i, j int) bool {
+		bi, li := parseLaneSuffix(out[i].ID)
+		bj, lj := parseLaneSuffix(out[j].ID)
+		if roleOrder(bi) != roleOrder(bj) {
+			return roleOrder(bi) < roleOrder(bj)
+		}
+		if li != lj {
+			return li < lj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
