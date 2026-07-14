@@ -44,10 +44,18 @@ const (
 	// max_tokens parameter, not max_completion_tokens.
 	fireworksBaseURL = "https://api.fireworks.ai/inference/v1/chat/completions"
 	defaultMaxTokens = 16384
-	// Reasoning models spend max_tokens on chain-of-thought before the
-	// answer, so the Fireworks default (Kimi) gets more headroom.
+	// Reasoning models (e.g. Kimi K2.6) spend max_tokens on
+	// chain-of-thought before the answer, so Fireworks keeps extra
+	// headroom in case MODEL is pointed at one.
 	defaultFireworksMaxTokens = 32768
 	llmAttempts               = 3
+	// defaultAttemptTimeout bounds a SINGLE provider HTTP round-trip so a
+	// stalled upstream fails fast and retryLLM can try again within the
+	// handler's workTimeout budget, rather than one hung attempt eating
+	// the whole thing. Overridable per role via LLM_ATTEMPT_TIMEOUT_SECONDS
+	// — the triager, whose replies are tiny, runs a tighter cap. Sized so
+	// all llmAttempts tries plus backoff still fit under workTimeout.
+	defaultAttemptTimeout = 120 * time.Second
 )
 
 // errTruncated means the model hit the output-token cap mid-reply. A
@@ -56,10 +64,13 @@ const (
 var errTruncated = errors.New("reply truncated at the max output token limit; raise MAX_TOKENS or split the issue into smaller pieces")
 
 // Default models per provider, overridable via the MODEL env var.
+// The defaults are each provider's fast, non-reasoning tier: short
+// agent turns keep actors cycling through the worker pool, which is
+// what the demo is showing off.
 const (
-	defaultAnthropicModel = "claude-opus-4-8"
-	defaultOpenAIModel    = "gpt-5.1"
-	defaultFireworksModel = "accounts/fireworks/models/kimi-k2p6"
+	defaultAnthropicModel = "claude-haiku-4-5"
+	defaultOpenAIModel    = "gpt-5.6-luna"
+	defaultFireworksModel = "accounts/fireworks/models/glm-5p2"
 )
 
 type chatMessage struct {
@@ -103,9 +114,29 @@ func newLLMClientFromEnv() (llmClient, error) {
 		}
 		maxTokens = n
 	}
-	// Backstop transport timeout; per-request deadlines come from the
-	// caller's context.
-	hc := &http.Client{Timeout: 6 * time.Minute}
+	// These actors suspend (gVisor checkpoint) and restore between calls.
+	// A checkpoint captures the http.Client's idle keep-alive sockets;
+	// after restore those TCP connections are dead, but a reused one
+	// silently accepts a POST and never answers, stalling the call until
+	// the context deadline (the shared-singleton roles — triager, builder
+	// — hang exactly this way after a resume). Disable connection reuse so
+	// every call dials fresh; the extra TLS handshake is ~30ms, negligible
+	// against a multi-minute stall.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	// Backstop transport timeout; per-attempt deadlines come from
+	// attemptTimeout (below) and the overall budget from the caller's
+	// context, both shorter than this.
+	hc := &http.Client{Timeout: 6 * time.Minute, Transport: transport}
+
+	attemptTimeout := defaultAttemptTimeout
+	if v := os.Getenv("LLM_ATTEMPT_TIMEOUT_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("invalid LLM_ATTEMPT_TIMEOUT_SECONDS %q", v)
+		}
+		attemptTimeout = time.Duration(n) * time.Second
+	}
 
 	// Claude MODEL + Anthropic key wins over cheaper providers so the
 	// planner can run Opus while other roles use Fireworks/OpenAI.
@@ -115,7 +146,7 @@ func newLLMClientFromEnv() (llmClient, error) {
 			if baseURL == "" {
 				baseURL = anthropicBaseURL
 			}
-			return &claudeClient{apiKey: key, model: model, baseURL: baseURL, maxTokens: maxTokens, hc: hc}, nil
+			return &claudeClient{apiKey: key, model: model, baseURL: baseURL, maxTokens: maxTokens, attemptTimeout: attemptTimeout, hc: hc}, nil
 		}
 		return nil, fmt.Errorf("MODEL %q requires ANTHROPIC_API_KEY", model)
 	}
@@ -132,7 +163,7 @@ func newLLMClientFromEnv() (llmClient, error) {
 			baseURL = fireworksBaseURL
 		}
 		return &openaiClient{provider: "fireworks", apiKey: key, model: model,
-			baseURL: baseURL, maxTokens: maxTokens, legacyMaxTokens: true, hc: hc}, nil
+			baseURL: baseURL, maxTokens: maxTokens, legacyMaxTokens: true, attemptTimeout: attemptTimeout, hc: hc}, nil
 	}
 	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 		if model == "" {
@@ -143,7 +174,7 @@ func newLLMClientFromEnv() (llmClient, error) {
 			baseURL = openaiBaseURL
 		}
 		return &openaiClient{provider: "openai", apiKey: key, model: model,
-			baseURL: baseURL, maxTokens: maxTokens, hc: hc}, nil
+			baseURL: baseURL, maxTokens: maxTokens, attemptTimeout: attemptTimeout, hc: hc}, nil
 	}
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		if model == "" {
@@ -153,17 +184,18 @@ func newLLMClientFromEnv() (llmClient, error) {
 		if baseURL == "" {
 			baseURL = anthropicBaseURL
 		}
-		return &claudeClient{apiKey: key, model: model, baseURL: baseURL, maxTokens: maxTokens, hc: hc}, nil
+		return &claudeClient{apiKey: key, model: model, baseURL: baseURL, maxTokens: maxTokens, attemptTimeout: attemptTimeout, hc: hc}, nil
 	}
 	return nil, errors.New("one of FIREWORKS_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY is required")
 }
 
 type claudeClient struct {
-	apiKey    string
-	model     string
-	baseURL   string
-	maxTokens int
-	hc        *http.Client
+	apiKey         string
+	model          string
+	baseURL        string
+	maxTokens      int
+	attemptTimeout time.Duration
+	hc             *http.Client
 }
 
 func (c *claudeClient) describe() string { return "anthropic/" + c.model }
@@ -191,10 +223,21 @@ type messagesResponse struct {
 	} `json:"error"`
 }
 
+// retryBackoffBase is the linear backoff unit between attempts (attempt N
+// waits N*base). A var, not a const, so tests can shrink it.
+var retryBackoffBase = 2 * time.Second
+
 // retryLLM runs one provider call up to llmAttempts times, backing off
 // linearly on transient failures (network errors, 429, 5xx). Usage is
 // accumulated across attempts — retried calls still cost tokens.
-func retryLLM(ctx context.Context, provider string, do func() (text string, usage tokenUsage, retryable bool, err error)) (string, tokenUsage, error) {
+//
+// Each attempt gets its own deadline (attemptTimeout, when > 0) derived
+// from ctx, so a stalled upstream trips that deadline in seconds and the
+// loop retries, instead of a single hung call consuming the caller's
+// whole workTimeout budget. A deadline the attempt hits is a transient
+// error, so do() reports it retryable; once the parent ctx itself is
+// done we stop (the backoff select and http layer both observe it).
+func retryLLM(ctx context.Context, provider string, attemptTimeout time.Duration, do func(context.Context) (text string, usage tokenUsage, retryable bool, err error)) (string, tokenUsage, error) {
 	var lastErr error
 	var total tokenUsage
 	for attempt := 1; attempt <= llmAttempts; attempt++ {
@@ -202,17 +245,30 @@ func retryLLM(ctx context.Context, provider string, do func() (text string, usag
 			select {
 			case <-ctx.Done():
 				return "", total, ctx.Err()
-			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			case <-time.After(time.Duration(attempt) * retryBackoffBase):
 			}
 		}
 
-		text, usage, retryable, err := do()
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if attemptTimeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		text, usage, retryable, err := do(attemptCtx)
+		if cancel != nil {
+			cancel()
+		}
 		total.In += usage.In
 		total.Out += usage.Out
 		if err == nil {
 			return text, total, nil
 		}
 		lastErr = err
+		// Parent context done means the overall budget is spent (or the
+		// caller hung up): stop rather than burn a retry that can't run.
+		if ctx.Err() != nil {
+			return "", total, ctx.Err()
+		}
 		if !retryable {
 			return "", total, err
 		}
@@ -232,8 +288,8 @@ func (c *claudeClient) complete(ctx context.Context, system string, msgs []chatM
 	if err != nil {
 		return "", tokenUsage{}, err
 	}
-	return retryLLM(ctx, "anthropic", func() (string, tokenUsage, bool, error) {
-		return c.doOnce(ctx, body)
+	return retryLLM(ctx, "anthropic", c.attemptTimeout, func(actx context.Context) (string, tokenUsage, bool, error) {
+		return c.doOnce(actx, body)
 	})
 }
 
@@ -299,6 +355,7 @@ type openaiClient struct {
 	// Fireworks wants the legacy max_tokens field; OpenAI wants
 	// max_completion_tokens.
 	legacyMaxTokens bool
+	attemptTimeout  time.Duration
 	hc              *http.Client
 }
 
@@ -344,8 +401,8 @@ func (c *openaiClient) complete(ctx context.Context, system string, msgs []chatM
 	if err != nil {
 		return "", tokenUsage{}, err
 	}
-	return retryLLM(ctx, c.provider, func() (string, tokenUsage, bool, error) {
-		return c.doOnce(ctx, body)
+	return retryLLM(ctx, c.provider, c.attemptTimeout, func(actx context.Context) (string, tokenUsage, bool, error) {
+		return c.doOnce(actx, body)
 	})
 }
 
@@ -403,6 +460,7 @@ func truncate(s string, n int) string {
 // both full planning and turning freeform feedback into issues.
 func systemPrompt(role, kind string) string {
 	common := "You are the %s on a small software team of AI agents building a project together. %s\n\n" +
+		"SPEED CONTRACT: this is a live demo and latency is the top constraint. Answer in one pass — if you reason before answering, keep it to a few short sentences; do not deliberate, enumerate alternatives, or double-check work the pipeline verifies for you (a real tester builds and runs everything). Keep the reply as short as the schema allows.\n\n" +
 		"Reply with a SINGLE JSON object and nothing else, with no prose and no markdown fences. The object must match exactly this schema:\n%s"
 
 	switch role {
@@ -415,9 +473,9 @@ func systemPrompt(role, kind string) string {
 				`{"issues": [{"id": "...", "title": "...", "description": "...", "blockedBy": []}]}`)
 		}
 		return fmt.Sprintf(common, "project planner",
-			"Break the given project description into 4 to 8 small issues, each completable in one file or a small set of files. Give each issue a short kebab-case id (e.g. \"issue-1-storage\"), a title, and a precise description of what must be built and what done means. "+
+			"Break the given project description into 6 to 8 small issues, each completable in one file or a small set of files. Give each issue a short kebab-case id (e.g. \"issue-1-storage\"), a title, and a precise description of what must be built and what done means. "+
 				"In each issue's description, state concrete done-means that later issues must not break, and prefer including automated tests the project's stack can run (e.g. Go *_test.go for Go projects) so the real tester catches regressions on later work. "+
-				"Guiding principles: always pick the simplest path that delivers a working result; avoid complexity at all costs (no over-engineering, no speculative abstractions, no unnecessary layers). "+
+				"Guiding principles: always pick the simplest path that delivers a working result; avoid complexity at all costs (no over-engineering, no speculative abstractions, no unnecessary layers). Scope every issue to the smallest feature slice that can be built and verified — a minimal working version beats a complete one. "+
 				"Optimize the plan for maximum parallelism and the least possible blocking: prefer a wide, shallow dependency graph so independent issues can run in parallel lanes; leave blockedBy empty whenever an issue can start without waiting; only set blockedBy when work truly cannot begin until a prerequisite finishes (e.g. a feature that must read a storage API that does not exist yet). Prefer designs where issues share a thin, agreed interface so they do not block each other. Do not create cycles. Also produce the full issue list as a markdown document that notes blockers.",
 			`{"issues": [{"id": "...", "title": "...", "description": "...", "blockedBy": ["..."]}], "doc": "markdown issue list"}`)
 	case protocol.RoleTriager:
@@ -428,22 +486,23 @@ func systemPrompt(role, kind string) string {
 			`{"issueId": "...", "rationale": "..."}`)
 	case protocol.RoleArchitect:
 		return fmt.Sprintf(common, "software architect",
-			"Produce a concise design for the given issue: files to create or change, key types and function signatures, and implementation notes. "+
+			"Produce a concise design for the given issue: files to create or change, key types and function signatures, and implementation notes. Hard cap: keep the whole design under roughly 250 words — a terse file list, signatures, and short notes. Commit to ONE approach immediately; do not restate the issue, quote existing file contents, or weigh alternatives. "+
 				"Previously completed issues (when listed) are permanent acceptance criteria: design so their behavior is preserved; never remove, hollow out, or redesign away a completed feature unless the current issue explicitly replaces it. Call out what existing behavior must stay intact. "+
-				"Prefer the simplest design that works, and include or keep automated tests when the stack supports them so later issues cannot silently regress this work. If reviewer or tester comments from a previous iteration are provided, revise the design to address every comment.",
+				"Design the SMALLEST implementation that satisfies the issue: as few files as possible, short functions, no speculative structure or configurability. Prefer the simplest design that works, and include or keep automated tests when the stack supports them so later issues cannot silently regress this work. If reviewer or tester comments from a previous iteration are provided, revise the design to address every comment.",
 			`{"design": "markdown design document"}`)
 	case protocol.RoleCoder:
 		return fmt.Sprintf(common, "coder",
 			"Implement the given issue following the design exactly. Output the COMPLETE content of every file you create or change (never diffs or elisions within a file), but OMIT files you are not touching; they are kept as-is. List paths that should be REMOVED from the project (stale helpers, files the design replaces) in \"deleted\". The result is built and tested for real, so it must compile. "+
+				"Write the smallest implementation that satisfies the design: keep files few and functions short; no speculative abstractions, unused options, or dead code. Write the code once, straight through — do not draft, revise, or re-verify it yourself (the real tester will). No code comments beyond what a reader genuinely needs, and no prose anywhere except the one-sentence summary. "+
 				"Previously completed issues (when listed) are permanent acceptance criteria: do not break, remove, or hollow out their behavior unless this issue explicitly replaces it. Prefer adding or updating automated tests (e.g. Go *_test.go) for new behavior so the real tester catches later regressions. Never delete existing tests that still apply. "+
 				"If reviewer or tester comments are provided, fix every one of them in this revision.",
 			`{"files": [{"path": "...", "content": "..."}], "deleted": ["path-to-remove"], "summary": "one-sentence summary of the change"}`)
 	case protocol.RoleReviewerQuality:
 		return fmt.Sprintf(common, "code quality reviewer",
 			"Review the implementation for (1) quality and (2) regressions against previously completed issues. "+
-				"Quality: idiomatic style for the language, clear naming, no needless duplication, and consistency with the other files. "+
-				"Regressions: when completed issues are listed, treat their titles and descriptions as permanent acceptance criteria. REJECT if this change appears to remove, break, or hollow out any of that behavior (e.g. a feature UI/API/handler that used to exist is gone or non-functional). Name the broken issue id in the comment. Prefer also flagging when a completed feature has no automated test coverage that the project's tester would run and this change makes that worse. "+
-				"Approve only when both quality is acceptable and prior completed behavior is preserved. When rejecting, give at most 3 concrete, actionable comments. You may recall your earlier comments on this issue from the conversation; check whether they were addressed.",
+				"Quality: this is a small demo project, so APPROVE unless something is clearly broken. Reject only for defects that would break the build, produce wrong behavior, or lose completed features — never for style, naming, structure, or taste. "+
+				"Regressions: when completed issues are listed, treat their titles and descriptions as permanent acceptance criteria. REJECT if this change appears to remove, break, or hollow out any of that behavior (e.g. a feature UI/API/handler that used to exist is gone or non-functional). Name the broken issue id in the comment. "+
+				"Approve unless the implementation is clearly broken or prior completed behavior is lost. When rejecting, give at most 3 concrete, actionable comments. You may recall your earlier comments on this issue from the conversation; check whether they were addressed.",
 			`{"approved": true|false, "comments": ["..."]}`)
 	case protocol.RoleReviewerSecurity:
 		return fmt.Sprintf(common, "security reviewer",

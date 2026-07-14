@@ -33,12 +33,10 @@ demo-agent-team_cmdline() {
 # that is set is mounted into every LLM agent; the agent binary picks a
 # provider from MODEL (Claude models → Anthropic) or from key presence.
 # Default role models use the "primary" provider (cheapest key present):
-# Fireworks > OpenAI > Anthropic.
-#
-# Role exceptions when specialized keys are available (even if another
-# provider is primary for other roles):
-#   - planner  → Claude Opus 4.8 when ANTHROPIC_API_KEY is set
-#   - architect → Kimi K2.7 Code when FIREWORKS_API_KEY is set
+# Fireworks > OpenAI > Anthropic. Defaults are each provider's fast,
+# non-reasoning tier so agent turns stay short and the demo's
+# scheduling/multiplexing is visible in near-real time; point
+# AGENT_MODEL (or a per-role override) at a bigger model for fidelity.
 #
 # Per-role models: AGENT_MODEL is the default for every LLM role.
 # Optional overrides: AGENT_MODEL_PLANNER, AGENT_MODEL_ARCHITECT,
@@ -51,35 +49,18 @@ demo-agent-team_llm_env() {
   ANTHROPIC_API_KEY_VALUE="${ANTHROPIC_API_KEY:-}"
 
   if [[ -n "${FIREWORKS_API_KEY:-}" ]]; then
-    LLM_DEFAULT_MODEL=accounts/fireworks/models/kimi-k2p6
-    LLM_PLANNER_MODEL=accounts/fireworks/models/kimi-k2p7-code
-    LLM_ARCHITECT_MODEL=accounts/fireworks/models/kimi-k2p7-code
-    LLM_BUILDER_MODEL=accounts/fireworks/models/glm-5p2
-    LLM_DEPLOYER_MODEL=accounts/fireworks/models/glm-5p2
+    LLM_DEFAULT_MODEL=accounts/fireworks/models/glm-5p2
   elif [[ -n "${OPENAI_API_KEY:-}" ]]; then
-    LLM_DEFAULT_MODEL=gpt-5.1
-    LLM_PLANNER_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_ARCHITECT_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_BUILDER_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_DEPLOYER_MODEL="${LLM_DEFAULT_MODEL}"
+    LLM_DEFAULT_MODEL=gpt-5.6-luna
   elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-    LLM_DEFAULT_MODEL=claude-opus-4-8
-    LLM_PLANNER_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_ARCHITECT_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_BUILDER_MODEL="${LLM_DEFAULT_MODEL}"
-    LLM_DEPLOYER_MODEL="${LLM_DEFAULT_MODEL}"
+    LLM_DEFAULT_MODEL=claude-haiku-4-5
   else
     return 1
   fi
-
-  # Prefer Opus for planning whenever Anthropic is available.
-  if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-    LLM_PLANNER_MODEL=claude-opus-4-8
-  fi
-  # Prefer Kimi K2.7 Code for architecture whenever Fireworks is available.
-  if [[ -n "${FIREWORKS_API_KEY:-}" ]]; then
-    LLM_ARCHITECT_MODEL=accounts/fireworks/models/kimi-k2p7-code
-  fi
+  LLM_PLANNER_MODEL="${LLM_DEFAULT_MODEL}"
+  LLM_ARCHITECT_MODEL="${LLM_DEFAULT_MODEL}"
+  LLM_BUILDER_MODEL="${LLM_DEFAULT_MODEL}"
+  LLM_DEPLOYER_MODEL="${LLM_DEFAULT_MODEL}"
 }
 
 # Build the tester workload image and echo the digest-pinned reference.
@@ -121,6 +102,12 @@ demo-agent-team_deploy() {
     echo "KO_DOCKER_REPO must be set (see hack/ate-dev-env.sh.example)" >&2
     return 1
   fi
+  # Pin ko to the host platform. .ko.yaml lists two defaultPlatforms
+  # (amd64+arm64); building both makes ko fetch the base image for each
+  # platform concurrently, which races on a shared options slice inside
+  # ko's getBaseImage and segfaults. kind only needs the host arch.
+  # Respect an explicit override (e.g. from install-ate-kind.sh).
+  export KO_DEFAULTPLATFORMS="${KO_DEFAULTPLATFORMS:-linux/$(go env GOARCH)}"
 
   local tester_image
   tester_image=$(demo-agent-team_build_tester)
@@ -194,12 +181,10 @@ demo-agent-team_usage() {
   echo ""
   echo "  Required env: FIREWORKS_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY, plus BUCKET_NAME"
   echo "                (all keys that are set are mounted; primary provider is Fireworks > OpenAI > Anthropic)"
-  echo "  Optional env: AGENT_MODEL (default for most roles;"
-  echo "                  Fireworks: kimi-k2p6, OpenAI: gpt-5.1, Anthropic: claude-opus-4-8)"
+  echo "  Optional env: AGENT_MODEL (default for every LLM role; fast-tier defaults —"
+  echo "                  Fireworks: glm-5p2, OpenAI: gpt-5.6-luna, Anthropic: claude-haiku-4-5)"
   echo "                AGENT_MODEL_PLANNER / AGENT_MODEL_ARCHITECT / AGENT_MODEL_BUILDER / AGENT_MODEL_DEPLOYER"
-  echo "                  (planner → claude-opus-4-8 when ANTHROPIC_API_KEY is set;"
-  echo "                   architect → kimi-k2p7-code when FIREWORKS_API_KEY is set;"
-  echo "                   builder/deployer Fireworks defaults: glm-5p2)"
+  echo "                  (per-role overrides, e.g. AGENT_MODEL_PLANNER=claude-opus-4-8)"
   echo "                CD_REGISTRY_PUSH / CD_REGISTRY_PULL (image repo for the CD stage;"
   echo "                defaults target the kind local registry)"
   echo "  See demos/agent-team/README.md for the walkthrough."

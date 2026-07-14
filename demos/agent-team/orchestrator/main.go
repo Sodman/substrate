@@ -69,7 +69,6 @@ func main() {
 		project    = pflag.String("project", envOr("PROJECT_PROMPT", defaultProject), "Default project the team builds")
 		outDir     = pflag.String("out-dir", os.Getenv("OUT_DIR"), "If set, dump the produced files here on completion")
 		maxIters   = pflag.Int("max-review-iterations", envIntOr("MAX_REVIEW_ITERATIONS", defaultMaxIterations), "Review-loop cap per issue")
-		parallel   = pflag.Int("parallel-issues", envIntOr("PARALLEL_ISSUES", defaultParallelIssues), "Initial concurrent issues (lanes); live-scalable from the dashboard")
 		workerPool = pflag.String("worker-pool", envOr("WORKER_POOL", "agent-team"), "WorkerPool name to scale from the dashboard")
 		autoStart  = pflag.Bool("auto-start", envOr("AUTO_START", "false") == "true", "Start a run with the default project on boot")
 		bootstrap  = pflag.Bool("bootstrap", envOr("BOOTSTRAP", "true") == "true", "Create the atespace and actors before the first run (disable when they are managed externally, e.g. via kubectl ate)")
@@ -91,7 +90,9 @@ func main() {
 	}
 	defer sub.close()
 
-	pipe := newPipeline(sub, *maxIters, *parallel, *outDir)
+	// Issues in flight always equals the lane count: every run starts
+	// at one lane, and the user scales lanes live from the dashboard.
+	pipe := newPipeline(sub, *maxIters, defaultLanes, *outDir)
 	if !*bootstrap {
 		pipe.bootstrapped = true
 	}

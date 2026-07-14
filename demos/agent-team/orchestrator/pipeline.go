@@ -62,9 +62,10 @@ const (
 	maxIssueAttempts = 3
 	// Lanes = issues in flight at once. Lane 0 is the top-priority
 	// lane: its agent calls jump the permit queue over lower lanes.
-	// Starts at 1; the dashboard can add lanes up to maxLanes live.
-	defaultParallelIssues = 1
-	maxLanes              = 8
+	// Every run starts at one lane; the dashboard adds lanes up to
+	// maxLanes live.
+	defaultLanes = 1
+	maxLanes     = 8
 	// Fallback worker count for the permit pool when ListWorkers
 	// fails at run start.
 	defaultWorkerCount = 4
@@ -174,17 +175,17 @@ type pipeline struct {
 	idleWorkers int
 }
 
-func newPipeline(sub *substrateClient, maxIterations, parallel int, outDir string) *pipeline {
+func newPipeline(sub *substrateClient, maxIterations, initialLanes int, outDir string) *pipeline {
 	if maxIterations <= 0 {
 		maxIterations = defaultMaxIterations
 	}
-	if parallel <= 0 {
-		parallel = defaultParallelIssues
+	if initialLanes <= 0 {
+		initialLanes = defaultLanes
 	}
 	p := &pipeline{
 		sub:           sub,
 		maxIterations: maxIterations,
-		laneCount:     parallel,
+		laneCount:     initialLanes,
 		outDir:        outDir,
 		phase:         phaseIdle,
 		issueStates:   make(map[string]*issueState),

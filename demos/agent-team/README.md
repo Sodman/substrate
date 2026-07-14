@@ -11,7 +11,7 @@ atenet router.
 
 | Agent | Job |
 |---|---|
-| `planner` (shared) | Breaks the project into 4–8 issues; also turns freeform feedback into one or more issues |
+| `planner` (shared) | Breaks the project into 6–8 small issues; also turns freeform feedback into one or more issues |
 | `triager` (shared) | Picks the next todo issue a lane should tackle |
 | `architect-N` | Designs the implementation for one issue |
 | `coder-N` | Implements the design (changed files + deletions) |
@@ -23,11 +23,17 @@ atenet router.
 
 Per lane, per issue:
 
-```
-triage → design → implement → test (REAL execution) → review (2 reviewers IN PARALLEL)
-           ↑                     |                        |
-           └── checks fail ──────┘── any reviewer rejects─┘
-                        (max 3 iterations, then the issue closes "with waivers")
+```mermaid
+flowchart LR
+    triage["triage<br/>shared triager claims<br/>the next todo issue"] --> design["design<br/>architect-N"]
+    design --> implement["implement<br/>coder-N"]
+    implement --> test{"test<br/>tester-N — REAL execution<br/>go vet/build/test · node · python"}
+    test -->|"checks pass"| review{"review · 2 reviewers IN PARALLEL<br/>quality (+ regressions) · security"}
+    test -->|"checks fail"| design
+    review -->|"all approve"| done(["done"])
+    review -->|"any reviewer rejects"| design
+    test -.->|"iteration cap (3)"| waived(["done<br/>with waivers"])
+    review -.->|"iteration cap (3)"| waived
 ```
 
 Design, implement, and quality review receive the list of **done** issues as
@@ -38,14 +44,20 @@ re-runs the full merged project (including those tests) on every issue.
 And every issue that lands triggers the continuous-deployment stage
 (coalesced: builds never stack):
 
-```
-issue done → builder writes Dockerfile → kaniko Job builds+pushes → deployer writes
-             ↑ (build log fed back,       the image                  manifests → apply →
-             │  max 2 repairs; no EXPOSE                             rollout → curl probe
-             │  is a free repair)                                       |        ↑ (errors fed
-             │                                                          |        back, max 2)
-             └── code-shaped failure? file a fix-it issue ←─────────────┘
-                 (crash or unreachable HTTP; max 2 per run)
+```mermaid
+flowchart TB
+    done(["issue reaches done"]) -->|"kick · coalesced: builds never stack"| builder["builder<br/>writes Dockerfile<br/>(mandatory EXPOSE)"]
+    builder --> kaniko{"kaniko Job<br/>build + push image"}
+    kaniko -->|"build fails · max 2 repairs"| builder
+    builder -->|"no EXPOSE · free repair"| builder
+    kaniko --> deployer["deployer<br/>writes k8s manifests"]
+    deployer --> apply{"orchestrator<br/>sanitize + server-side apply"}
+    apply -->|"apply / rollout fails · max 2 repairs"| deployer
+    apply --> rollout["rollout Available"]
+    rollout --> probe{"curl probe Job<br/>GET / over cluster DNS"}
+    probe -->|"HTTP 2xx/3xx"| deployed(["deployed"])
+    probe -->|"crash / unreachable"| fixit["file a fix-it issue<br/>via the planner feedback path<br/>(max 2 per run)"]
+    fixit -.->|"team fixes the code → lands → re-triggers CD"| done
 ```
 
 With more lanes than free workers, demand exceeds the pool. That is the
@@ -53,6 +65,46 @@ point — and both the lane count and the worker pool can be scaled live
 from the dashboard while a run is in flight.
 
 ## What substrate does here
+
+```mermaid
+flowchart TB
+    user(["Operator · browser dashboard"])
+
+    subgraph orch["Orchestrator + Dashboard · in-cluster Deployment"]
+        pipe["Pipeline state machine<br/>issue board · parallel lanes"]
+        cd["CD stage<br/>kaniko build · sanitize + k8s apply"]
+        sem{{"Priority semaphore<br/>sized to the live worker count<br/>permits granted strictly in lane order"}}
+    end
+
+    router[["atenet router<br/>addresses agents by Host header<br/>(role.agent-team.actors…)<br/>restores a checkpoint onto any free worker"]]
+    cp["Substrate control-plane API"]
+
+    subgraph pool["WorkerPool · 4 pods (live-scalable 1–16)"]
+        direction LR
+        w0["worker-0<br/>coder-1 RUNNING"]
+        w1["worker-1<br/>reviewer-quality-1 RUNNING"]
+        w2["worker-2<br/>reviewer-security-1 RUNNING"]
+        w3["worker-3<br/>idle"]
+    end
+
+    subgraph roster["Actors · 9 by default — idle ones are SUSPENDED snapshots (RAM rides in the checkpoint)"]
+        direction LR
+        shared["Shared singletons<br/>planner · triager<br/>builder · deployer"]
+        perlane["Per lane × N<br/>architect · coder · tester<br/>reviewer-quality · reviewer-security"]
+    end
+
+    api[("Provider API<br/>Fireworks / OpenAI / Anthropic")]
+
+    user -->|"start run · feedback · scale lanes / workers"| pipe
+    pipe --> sem
+    cd --> sem
+    sem -->|"1 permit per actor it activates"| router
+    router -->|"resume onto a free worker"| pool
+    pool -.->|"the running actor is one of"| roster
+    roster -->|"non-streaming LLM call from inside the gVisor sandbox"| api
+    roster -.->|"idle 5s → self-suspend"| cp
+    cp -.->|"checkpoint saved, worker released"| pool
+```
 
 - **9 actors on 4 workers (defaults).** Each role is an `ActorTemplate`,
   and each lane gets its own actor per role from that template (shared
@@ -104,16 +156,17 @@ kubectl wait --for=condition=Ready actortemplate --all -n agent-team-demo --time
 ```
 
 The agents talk to the Fireworks, OpenAI, or Anthropic API. Every key
-you supply is mounted into the agents; the primary provider for most
-roles is the cheapest key present (Fireworks, then OpenAI, then
-Anthropic). Fireworks serves open models (default: Kimi K2.6) behind an
-OpenAI-compatible endpoint and is the cheap option when you're
-iterating on the demo itself.
+you supply is mounted into the agents; the primary provider is the
+cheapest key present (Fireworks, then OpenAI, then Anthropic).
+Fireworks serves open models behind an OpenAI-compatible endpoint and
+is the cheap option when you're iterating on the demo itself.
 
-**Role exceptions** (even when another provider is primary for other roles):
-
-- **Planner:** when `ANTHROPIC_API_KEY` is set → **Claude Opus 4.8** (`AGENT_MODEL_PLANNER`)
-- **Architect:** when `FIREWORKS_API_KEY` is set → **Kimi K2.7 Code** (`AGENT_MODEL_ARCHITECT`)
+Every role defaults to the primary provider's **fast, non-reasoning
+tier** (GLM 5.2 / GPT-5.6 Luna / Claude Haiku 4.5). Short agent turns
+keep actors cycling through the worker pool in near-real time — which
+is what the demo is showing off. Point `AGENT_MODEL` (or a per-role
+override below) at a bigger model when you want output fidelity over
+pace, e.g. `AGENT_MODEL_PLANNER=claude-opus-4-8`.
 
 On GKE, use `./hack/install-ate.sh --deploy-demo-agent-team` with your
 usual env (`BUCKET_NAME`, `KO_DOCKER_REPO`, …) plus one or more keys.
@@ -122,11 +175,11 @@ Optional model env vars (baked into each ActorTemplate's `MODEL`):
 
 | Env | Roles | Default |
 |---|---|---|
-| `AGENT_MODEL` | triager, coder, reviewers (and fallback) | Fireworks: `kimi-k2p6`; OpenAI: `gpt-5.1`; Anthropic: `claude-opus-4-8` |
-| `AGENT_MODEL_PLANNER` | planner | **`claude-opus-4-8` when Anthropic key is set**; else Fireworks `kimi-k2p7-code` / primary default |
-| `AGENT_MODEL_ARCHITECT` | architect | **`kimi-k2p7-code` when Fireworks key is set**; else primary default |
-| `AGENT_MODEL_BUILDER` | builder | Fireworks: `glm-5p2`; else primary default |
-| `AGENT_MODEL_DEPLOYER` | deployer | Fireworks: `glm-5p2`; else primary default |
+| `AGENT_MODEL` | every LLM role (default) | Fireworks: `glm-5p2`; OpenAI: `gpt-5.6-luna`; Anthropic: `claude-haiku-4-5` |
+| `AGENT_MODEL_PLANNER` | planner | primary default |
+| `AGENT_MODEL_ARCHITECT` | architect | primary default |
+| `AGENT_MODEL_BUILDER` | builder | primary default |
+| `AGENT_MODEL_DEPLOYER` | deployer | primary default |
 
 The dashboard roster shows each actor's model after its first `/work` call.
 
@@ -299,10 +352,10 @@ go run ./demos/agent-team/orchestrator --out-dir /tmp/agent-team-out
 `--out-dir` dumps the produced project files on completion so you can
 `go build` what the team wrote. `--bootstrap=false` skips actor
 creation if you manage actors yourself with `kubectl ate`.
-`--parallel-issues` / `PARALLEL_ISSUES` sets the initial lane count
-(default 1); more lanes means more actors and more worker contention
-for the priority semaphore to arbitrate. Both lanes and workers are
-also adjustable live from the dashboard.
+Issues in flight always equals the lane count: every run starts at one
+lane, and you scale lanes (and workers) live from the dashboard — more
+lanes means more actors and more worker contention for the priority
+semaphore to arbitrate.
 
 ## Watch the multiplexing
 
@@ -338,7 +391,8 @@ seconds after their turn.
   a run terminates however opinionated the reviewers are; capped issues
   close as "done with waivers".
 - Agent calls are real, non-streaming LLM API calls made from inside
-  the sandbox; a coder turn can take 30 to 60 s. The orchestrator
+  the sandbox; a coder turn typically takes 10 to 30 s on the default
+  fast models (longer if you override to a bigger one). The orchestrator
   allows 180 s per call and retries transport-level failures with
   backoff for up to 5 minutes per step. Two transient races are normal
   and recover silently: a resume finding no free worker while another

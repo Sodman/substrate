@@ -15,8 +15,11 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-substrate/substrate/demos/agent-team/internal/protocol"
 )
@@ -173,6 +176,125 @@ func TestNewLLMClientFromEnvClaudeModelRequiresAnthropicKey(t *testing.T) {
 	if !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
 		t.Fatalf("error = %v, want mention of ANTHROPIC_API_KEY", err)
 	}
+}
+
+// A hung attempt must trip its own deadline in ~attemptTimeout and let
+// the loop retry, instead of consuming the caller's whole budget. This
+// is the fix for the stall where one hung Fireworks call ate the full
+// 290s workTimeout.
+func TestRetryLLMHungAttemptTripsAndRetries(t *testing.T) {
+	old := retryBackoffBase
+	retryBackoffBase = time.Millisecond
+	defer func() { retryBackoffBase = old }()
+
+	// Parent budget far larger than attemptTimeout: if the per-attempt
+	// deadline were NOT applied, attempt 1 would block on the parent for
+	// the full budget and no retry would ever run.
+	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var attempts int
+	text, _, err := retryLLM(parent, "test", 30*time.Millisecond,
+		func(actx context.Context) (string, tokenUsage, bool, error) {
+			attempts++
+			if attempts == 1 {
+				<-actx.Done() // simulate a stalled upstream
+				return "", tokenUsage{}, true, actx.Err()
+			}
+			return "ok", tokenUsage{}, false, nil
+		})
+	if err != nil {
+		t.Fatalf("retryLLM err = %v, want nil (should have retried)", err)
+	}
+	if text != "ok" {
+		t.Fatalf("text = %q, want %q", text, "ok")
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2 (hang on 1, success on 2)", attempts)
+	}
+}
+
+// Each attempt runs under a deadline derived from, and tighter than, the
+// parent context — that is what bounds a single call.
+func TestRetryLLMAppliesPerAttemptDeadline(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	parentDL, _ := parent.Deadline()
+
+	_, _, err := retryLLM(parent, "test", 60*time.Second,
+		func(actx context.Context) (string, tokenUsage, bool, error) {
+			dl, ok := actx.Deadline()
+			if !ok {
+				t.Fatal("attempt ctx has no deadline")
+			}
+			if !dl.Before(parentDL) {
+				t.Fatalf("attempt deadline %v not tighter than parent %v", dl, parentDL)
+			}
+			if d := time.Until(dl); d > 61*time.Second {
+				t.Fatalf("attempt deadline %v too far out, want ~60s", d)
+			}
+			return "ok", tokenUsage{}, false, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A parent-context cancellation stops the loop rather than burning
+// further retries against a dead budget.
+func TestRetryLLMStopsWhenParentDone(t *testing.T) {
+	old := retryBackoffBase
+	retryBackoffBase = time.Millisecond
+	defer func() { retryBackoffBase = old }()
+
+	parent, cancel := context.WithCancel(context.Background())
+	var attempts int
+	_, _, err := retryLLM(parent, "test", time.Second,
+		func(actx context.Context) (string, tokenUsage, bool, error) {
+			attempts++
+			cancel() // caller hangs up mid-call
+			return "", tokenUsage{}, true, errors.New("transient")
+		})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (must not retry a dead budget)", attempts)
+	}
+}
+
+func TestNewLLMClientFromEnvAttemptTimeout(t *testing.T) {
+	t.Setenv("FIREWORKS_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+	t.Setenv("MODEL", "claude-haiku-4-5")
+
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("LLM_ATTEMPT_TIMEOUT_SECONDS", "")
+		c, err := newLLMClientFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.(*claudeClient).attemptTimeout; got != defaultAttemptTimeout {
+			t.Fatalf("attemptTimeout = %v, want default %v", got, defaultAttemptTimeout)
+		}
+	})
+	t.Run("override", func(t *testing.T) {
+		t.Setenv("LLM_ATTEMPT_TIMEOUT_SECONDS", "60")
+		c, err := newLLMClientFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.(*claudeClient).attemptTimeout; got != 60*time.Second {
+			t.Fatalf("attemptTimeout = %v, want 60s", got)
+		}
+	})
+	t.Run("invalid", func(t *testing.T) {
+		t.Setenv("LLM_ATTEMPT_TIMEOUT_SECONDS", "0")
+		if _, err := newLLMClientFromEnv(); err == nil {
+			t.Fatal("expected error for LLM_ATTEMPT_TIMEOUT_SECONDS=0")
+		}
+	})
 }
 
 func TestNewLLMClientFromEnvFireworksWhenNoClaudeModel(t *testing.T) {

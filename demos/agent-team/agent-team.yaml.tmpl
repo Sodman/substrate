@@ -173,6 +173,12 @@ spec:
       value: "${AGENT_MODEL}"
     - name: SUSPEND_AFTER_SECONDS
       value: "5"
+    # Triage replies are tiny (one id + a sentence), so a healthy call is
+    # ~10s; cap each attempt at 60s so a stalled provider trips fast and
+    # retryLLM retries within the agent's workTimeout budget. Other roles
+    # emit larger outputs and use the 120s default.
+    - name: LLM_ATTEMPT_TIMEOUT_SECONDS
+      value: "60"
     - name: ATESPACE
       value: "agent-team"
     - name: FIREWORKS_API_KEY
@@ -630,8 +636,6 @@ spec:
           value: "agent-team"
         - name: DEMO_NAMESPACE
           value: "agent-team-demo"
-        - name: PARALLEL_ISSUES
-          value: "1"
         - name: CD_ENABLED
           value: "true"
         # kaniko pushes over the docker network (plain HTTP); the
